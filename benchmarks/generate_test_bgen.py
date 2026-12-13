@@ -210,6 +210,13 @@ def get_test_configurations(mode="standard"):
         {"name": "enc_8bit", "n_samples": 100000, "n_variants": 2000, "compression": "zlib", "bit_depth": 8},
         {"name": "enc_16bit", "n_samples": 100000, "n_variants": 2000, "compression": "zlib", "bit_depth": 16},
         {"name": "enc_zstd", "n_samples": 100000, "n_variants": 2000, "use_zstd": True, "bit_depth": 8},
+        # Also used by those suites, from the older matrix: the 5000 x 5000
+        # encoding set and the 20k-variant control for the index suite.
+        {"name": "medium", "n_samples": 5000, "n_variants": 5000, "compression": "zlib", "bit_depth": 8},
+        {"name": "medium_zstd", "n_samples": 5000, "n_variants": 5000, "use_zstd": True, "bit_depth": 8},
+        {"name": "medium_16bit", "n_samples": 5000, "n_variants": 5000, "compression": "zlib", "bit_depth": 16},
+        {"name": "medium_32bit", "n_samples": 5000, "n_variants": 5000, "compression": "zlib", "bit_depth": 32},
+        {"name": "extreme_tall", "n_samples": 2000, "n_variants": 20000, "compression": "zlib", "bit_depth": 8},
     ]
 
     # The compare_libraries.py ladder: 10k variants, 500 to 500k samples. The

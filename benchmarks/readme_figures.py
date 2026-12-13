@@ -13,6 +13,9 @@
    `bgen` package. Each library is imported and its reader function built
    before the timer starts, so the figure is open plus read, and the median of
    5 processes each is reported.
+4. Parallel decode against ``num_threads=1``: a full decode at 100k samples x
+   10k variants, each the fastest of 3 warm calls in a fresh process, median
+   over 3 rounds that alternate the order.
 
 Run from the repository root with lazybgen built in place and the ladder
 fixtures generated (``generate_test_bgen.py --mode ladder``):
@@ -76,6 +79,16 @@ per_lookup = [res[k] / len(pos) * 1e6 for k in ("load_bgen_loop", "open_reader_l
 print(*per_lookup, res["stream"] / N[0] * 1e6, N[0])
 """
 
+THREADS = HDR + r"""
+bf, sf = fixture_paths(sys.argv[1], 100000, 10000)
+kw = {"sample_path": str(sf), "nan_action": "mean", "num_threads": int(sys.argv[2])}
+lazybgen.load_bgen(str(bf), **kw)
+ts = []
+for _ in range(3):
+    t = time.perf_counter(); lazybgen.load_bgen(str(bf), **kw); ts.append(time.perf_counter() - t)
+print(min(ts))
+"""
+
 FRESH = HDR + r"""
 import pathlib
 from compare_libraries import bgen_workloads, lazybgen_workloads
@@ -126,6 +139,16 @@ def main():
     print(
         "fresh-process single @500k (open + read, median of 5): "
         + ", ".join(f"{lib} {statistics.median(v) * 1e3:.0f} ms" for lib, v in fresh.items()),
+        flush=True,
+    )
+
+    threads = {}
+    for rnd in range(3):
+        for nt in ("1", "0") if rnd % 2 == 0 else ("0", "1"):
+            threads.setdefault(nt, []).append(float(run(THREADS, d, nt)))
+    one, default = statistics.median(threads["1"]), statistics.median(threads["0"])
+    print(
+        f"full decode @100k: num_threads=1 {one:.2f} s, default {default * 1e3:.0f} ms ({one / default:.1f}x)",
         flush=True,
     )
 

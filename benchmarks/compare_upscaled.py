@@ -84,9 +84,9 @@ REGION_LADDER = [50, 500, 2000, 5000]
 # (compression, bit_depth) fixture variants for the encoding suite.
 ENCODINGS = [("zlib", 8), ("zstd", 8), ("zlib", 16), ("zlib", 32)]
 
-# Shapes to try for the encoding suite. 5000 x 5000 exists for every encoding
-# today; the 100k shape needs the fixtures listed in the README, and is skipped
-# when they are absent.
+# Shapes to try for the encoding suite. Both come from
+# `generate_test_bgen.py --mode upscale`; a shape whose fixtures are absent is
+# skipped.
 ENCODING_SHAPES = [(5000, 5000), (100000, 2000)]
 
 # (samples, variants) pairs for the index suite: the same sample count with two
@@ -800,7 +800,8 @@ def parse_int_list(text):
     return [int(x) for x in text.split(",") if x.strip()]
 
 
-def main():
+def build_parser():
+    """The command-line options; ``case_ab.py`` reuses them to rebuild one case."""
     p = argparse.ArgumentParser(description="Upscaled lazybgen vs bgen benchmark (heavier workload shapes)")
     p.add_argument("--data-dir", default="benchmarks/test_data")
     p.add_argument("--output", default="benchmarks/compare_upscaled_results.json")
@@ -845,14 +846,21 @@ def main():
         default="default",
         help="Allocator regime for output matrices; see compare_libraries.set_malloc_regime.",
     )
+    p.add_argument(
+        "--shuffle-seed",
+        type=int,
+        default=None,
+        help="Run the suites, and the cases within each suite, in an order shuffled with this seed. "
+        "A short read is sensitive to the allocator state the cases before it leave, so a fixed "
+        "order can make one case look slower on one build in every round; giving each round its "
+        "own seed (ab_run.sh does) turns that into round-to-round disagreement instead.",
+    )
     p.set_defaults(interleave=True)
-    args = p.parse_args()
+    return p
 
-    if args.list:
-        for name in SUITES:
-            print(name)
-        return
 
+def resolve_args(p, args):
+    """Normalize parsed options in place; return (requested suites, sizes)."""
     args.dtype = np.float64 if args.dtype == "float64" else np.float32
     args.region_sizes = parse_int_list(args.region_sizes)
     args.cohort_fractions = parse_float_list(args.cohort_fractions)
@@ -869,6 +877,23 @@ def main():
         sizes = [s for s in SIZES if s[0] in keep]
         if not sizes:
             p.error(f"--sizes matched nothing; ladder labels are {[s[0] for s in SIZES]}")
+    return requested, sizes
+
+
+def main():
+    p = build_parser()
+    args = p.parse_args()
+
+    if args.list:
+        for name in SUITES:
+            print(name)
+        return
+
+    requested, sizes = resolve_args(p, args)
+    rng = random.Random(args.shuffle_seed) if args.shuffle_seed is not None else None
+    if rng is not None:
+        requested = list(requested)
+        rng.shuffle(requested)
 
     malloc_note = set_malloc_regime(args.malloc_regime)
     cache_clear = sample_cache_clearer()
@@ -893,12 +918,15 @@ def main():
         "interleaved": args.interleave,
         "malloc_regime": malloc_note,
         "sample_cache_cleared": cache_clear is not None,
+        "shuffle_seed": args.shuffle_seed,
         "suites": {},
     }
 
     for name in requested:
         print(f"\n=== {name} ===")
         cases = SUITE_BUILDERS[name](args, sizes)
+        if rng is not None:
+            rng.shuffle(cases)
         if not cases:
             print("  no fixtures found for this suite; skipped")
             out["suites"][name] = []
