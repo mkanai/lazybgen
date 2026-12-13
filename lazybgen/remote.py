@@ -5,7 +5,9 @@ import json
 import logging
 import os
 import tempfile
-from typing import Dict, Optional
+import threading
+import time
+from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +70,13 @@ _logged_core_switch = False
 
 
 def _mark_forked() -> None:
-    # Only a flag write: at-fork hooks must not take locks or import modules.
-    global _forked
+    # Each process checks its first open of an index against the bucket; a
+    # child does not inherit its parent's checked entries.
+    _bgi_memory_cache.clear()
+    # Only plain writes: at-fork hooks must not take locks or import modules.
+    # The cache lock may have been held by a parent thread; start a fresh one.
+    global _forked, _bgi_cache_lock
+    _bgi_cache_lock = threading.Lock()
     _forked = True
 
 
@@ -272,13 +279,30 @@ def _local_bgi_cache_path(bgi_path: str, storage_options: Optional[Dict] = None)
     """
     key = bgi_path + "\x00" + _storage_options_discriminator(storage_options)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-    return os.path.join(_bgi_cache_dir(), f"{digest}-{os.path.basename(bgi_path)}")
+    # The digest identifies the index; the name is kept for readability, its
+    # last 200 bytes only, so the versioned name stays within the usual
+    # 255-byte limit on a file name.
+    name = os.path.basename(bgi_path).encode("utf-8")[-200:].decode("utf-8", "ignore")
+    return os.path.join(_bgi_cache_dir(), f"{digest}-{name}")
 
 
 # Global BGI memory cache to avoid repeated downloads. Keyed by (remote URL,
 # storage_options discriminator) so an index fetched under different credentials
-# / billing project / anon-vs-authed is not reused; value is the local path.
-_bgi_memory_cache: Dict[str, str] = {}
+# / billing project / anon-vs-authed is not reused. The value is the local path
+# and when it was last checked against the bucket (time.monotonic()), in one
+# entry so a lookup never pairs one version's path with another's check time.
+_bgi_memory_cache: Dict[str, Tuple[str, float]] = {}
+_bgi_cache_lock = threading.Lock()
+_BGI_RECHECK_SECONDS = 60.0
+
+
+def _remember_bgi(mem_key: str, path: str, checked: float) -> None:
+    """Record a checked index, unless a check that started later already has:
+    an overlapping older check must not bring back an older version."""
+    with _bgi_cache_lock:
+        entry = _bgi_memory_cache.get(mem_key)
+        if entry is None or entry[1] <= checked:
+            _bgi_memory_cache[mem_key] = (path, checked)
 
 
 def ensure_local_bgi(bgi_path: str, storage_options: Optional[Dict] = None, backend: Optional[str] = None) -> str:
@@ -319,15 +343,19 @@ def ensure_local_bgi(bgi_path: str, storage_options: Optional[Dict] = None, back
     mem_key = bgi_path + "\x00" + _storage_options_discriminator(storage_options)
 
     # Check memory cache first
-    if mem_key in _bgi_memory_cache:
-        cached_path = _bgi_memory_cache[mem_key]
-        # Verify the cached file still exists
-        if os.path.exists(cached_path):
-            logger.debug(f"Using BGI from memory cache: {cached_path}")
-            return cached_path
-        else:
-            # File was removed, clear from cache
-            del _bgi_memory_cache[mem_key]
+    # An index checked against the bucket within the last _BGI_RECHECK_SECONDS
+    # is used as is; after that the next open checks it again (one metadata
+    # request), so a long-running session sees a replaced index.
+    # Read once, never deleted here: threads opening readers concurrently
+    # must not race over removing an entry.
+    entry = _bgi_memory_cache.get(mem_key)
+    if entry is not None:
+        cached_path, checked_at = entry
+    if (entry is not None
+            and time.monotonic() - checked_at < _BGI_RECHECK_SECONDS
+            and os.path.exists(cached_path)):
+        logger.debug(f"Using BGI from memory cache: {cached_path}")
+        return cached_path
 
     # Cache under a dedicated directory keyed by a hash of (full URL,
     # storage_options), so same-named indexes in different buckets do not collide,
@@ -336,13 +364,6 @@ def ensure_local_bgi(bgi_path: str, storage_options: Optional[Dict] = None, back
     local_path = _local_bgi_cache_path(bgi_path, storage_options)
     cache_dir = os.path.dirname(local_path)
     os.makedirs(cache_dir, exist_ok=True)
-
-    # Check if already cached locally
-    if os.path.exists(local_path):
-        logger.info(f"Using cached BGI file: {local_path}")
-        # Add to memory cache
-        _bgi_memory_cache[mem_key] = local_path
-        return local_path
 
     scheme = bgi_path.split("://", 1)[0]
     pkg = _PACKAGE_FOR_SCHEME.get(scheme, f"{scheme}fs")
@@ -359,16 +380,47 @@ def ensure_local_bgi(bgi_path: str, storage_options: Optional[Dict] = None, back
             if use_obstore:
                 from .obstore_backend import ObstoreFileSystem
 
-                download = ObstoreFileSystem(**(storage_options or {})).download
+                ofs = ObstoreFileSystem(**(storage_options or {}))
+                download = ofs.download
+                fingerprint = ofs.fingerprint
             else:
                 import fsspec
 
                 if _forked and scheme == "gs":
                     # Keep the registry's choice unless it is gcsfs's extended class.
                     fs_class = gcs_filesystem_class(fsspec.get_filesystem_class(scheme))
-                    download = fs_class(**(storage_options or {})).get
+                    fs = fs_class(**(storage_options or {}))
                 else:
-                    download = fsspec.filesystem(scheme, **(storage_options or {})).get
+                    fs = fsspec.filesystem(scheme, **(storage_options or {}))
+                download = fs.get
+
+                def fingerprint(path, fs=fs):
+                    # Fresh metadata, not an answer from a directory listing
+                    # cached before the index was replaced.
+                    invalidate = getattr(fs, "invalidate_cache", None)
+                    if invalidate is not None:
+                        invalidate(path)
+                    return _fsspec_fingerprint(fs.info(path))
+
+            # The cache holds one file per remote version of the index, named
+            # by its fingerprint, so a cached file is reused only if the remote
+            # index has not been replaced since (one metadata request per
+            # process; the in-process cache above skips it), and a file once
+            # published never changes.
+            # Each attempt orders its result by when its own check started.
+            check_started = time.monotonic()
+            remote_id = fingerprint(bgi_path)
+            versioned = _versioned_bgi_path(local_path, remote_id)
+            if os.path.exists(versioned):
+                logger.info(f"Using cached BGI file: {versioned}")
+                # Mark it in use, so another job's prune of versions untouched
+                # for a day leaves it alone.
+                try:
+                    os.utime(versioned)
+                except OSError:
+                    pass
+                _remember_bgi(mem_key, versioned, check_started)
+                return versioned
 
             logger.info(f"Downloading BGI index from {bgi_path} to {local_path}...")
             # Download to a unique temp file in the SAME directory, then atomically
@@ -379,7 +431,12 @@ def ensure_local_bgi(bgi_path: str, storage_options: Optional[Dict] = None, back
             os.close(fd)
             try:
                 download(bgi_path, tmp_path)
-                os.replace(tmp_path, local_path)
+                # obstore pins its requests to the version it looked up; an
+                # fsspec transfer is not pinned, so check that the object it
+                # read is still the one the name says.
+                if not use_obstore and fingerprint(bgi_path) != remote_id:
+                    raise RuntimeError(f"{bgi_path} changed during the download")
+                os.replace(tmp_path, versioned)
             except BaseException:
                 # Clean up the partial temp file on any failure.
                 try:
@@ -388,15 +445,18 @@ def ensure_local_bgi(bgi_path: str, storage_options: Optional[Dict] = None, back
                     pass
                 raise
             logger.info("BGI index downloaded successfully")
-            _bgi_memory_cache[mem_key] = local_path
-            return local_path
+            _remove_other_versions(local_path, versioned)
+            _remember_bgi(mem_key, versioned, check_started)
+            return versioned
         except ImportError as e:
             raise ImportError(f"{pkg} is required for {scheme}:// support. Install with: pip install {pkg}") from e
         except Exception as e:
+            # A missing object, a denied permission or a failed certificate
+            # check will not change on a retry; only transient errors are retried.
+            if _is_permanent_error(e):
+                raise RuntimeError(f"Failed to download BGI file from {bgi_path}: {e}") from e
             if attempt < max_retries - 1:
                 logger.warning(f"BGI download attempt {attempt + 1} failed: {e}. Retrying...")
-                import time
-
                 time.sleep(retry_delay)
                 retry_delay *= 2
             else:
@@ -405,6 +465,80 @@ def ensure_local_bgi(bgi_path: str, storage_options: Optional[Dict] = None, back
     # Unreachable for max_retries >= 1 (the loop always returns or raises), but
     # guards the type contract and a misconfigured max_retries <= 0.
     raise RuntimeError(f"Failed to download BGI file from {bgi_path}")
+
+
+def object_fingerprint(size: Any, version: Any = None, etag: Any = None) -> str:
+    """Identity of one version of a remote object, the same whichever transport
+    read the metadata: its size plus its generation or version when the store
+    reports one (GCS generation, S3 VersionId), else its ETag."""
+    # S3 reports the version "null" for an object written while versioning was
+    # off or suspended, and keeps it when the object is replaced.
+    if version not in (None, "", "null"):
+        return f"size={int(size)}|version={version}"
+    if etag not in (None, ""):
+        return f"size={int(size)}|etag={str(etag).strip(chr(34))}"
+    return f"size={int(size)}"
+
+
+def _fsspec_fingerprint(info: Dict) -> str:
+    """object_fingerprint from an fsspec info() dict (gcsfs and s3fs name the
+    fields differently)."""
+    version = info.get("generation") or info.get("VersionId") or info.get("version_id")
+    etag = info.get("ETag") or info.get("etag")
+    return object_fingerprint(info["size"], version, etag)
+
+
+def _versioned_bgi_path(local_path: str, remote_id: str) -> str:
+    """The cache file for one remote version of an index."""
+    tag = hashlib.sha256(remote_id.encode("utf-8")).hexdigest()[:12]
+    directory, name = os.path.split(local_path)
+    digest, _, rest = name.partition("-")
+    return os.path.join(directory, f"{digest}-{tag}-{rest}")
+
+
+_STALE_VERSION_SECONDS = 24 * 3600
+
+
+def _remove_other_versions(local_path: str, keep: str) -> None:
+    """Delete cached copies of other versions of this index that have not been
+    touched for a day (best effort): a version published just now by another
+    job may still be about to be opened."""
+    cutoff = time.time() - _STALE_VERSION_SECONDS
+    directory, name = os.path.split(local_path)
+    digest, _, rest = name.partition("-")
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return
+    for entry in entries:
+        path = os.path.join(directory, entry)
+        if path == keep or not entry.startswith(digest + "-"):
+            continue
+        if entry == name or entry.endswith("-" + rest) or entry == name + ".id":
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+            except OSError:
+                pass
+
+
+def _is_permanent_error(e: BaseException) -> bool:
+    """Whether a download error is one a retry cannot fix."""
+    if isinstance(e, (FileNotFoundError, PermissionError, NotADirectoryError, IsADirectoryError)):
+        return True
+    # obstore's own errors carry neither an errno class nor a status code.
+    if type(e).__name__ in ("NotFoundError", "PermissionDeniedError", "UnauthenticatedError"):
+        return True
+    code = getattr(e, "code", None) or getattr(e, "status", None)
+    if code in (401, 403, 404):
+        return True
+    message = str(e)
+    # gcsfs raises a plain OSError("Forbidden: ...") for a 403. A failed
+    # certificate check reads as OpenSSL's text, or rustls's under obstore.
+    return ((isinstance(e, OSError) and message.startswith("Forbidden"))
+            or "CERTIFICATE_VERIFY_FAILED" in message
+            or "certificate verify failed" in message
+            or "InvalidCertificate" in message)
 
 
 def clear_bgi_cache() -> None:
@@ -416,4 +550,4 @@ def clear_bgi_cache() -> None:
 
 def get_bgi_cache_info() -> Dict[str, str]:
     """Get information about cached BGI files."""
-    return _bgi_memory_cache.copy()
+    return {key: entry[0] for key, entry in list(_bgi_memory_cache.items())}

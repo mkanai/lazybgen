@@ -10,6 +10,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from lazybgen.remote import _versioned_bgi_path
+
+_INFO = {"size": 13, "etag": "e1"}
+_ID = "size=13|etag=e1"
+
 from lazybgen.remote import (
     _local_bgi_cache_path,
     _storage_options_discriminator,
@@ -44,10 +49,11 @@ class TestBGIMemoryCache:
         """Test that GCS paths are cached after successful download."""
         gcs_path = "gs://bucket/test.bgi"
         monkeypatch.setenv("LAZYBGEN_BGI_CACHE_DIR", str(tmp_path))
-        expected_local = _local_bgi_cache_path(gcs_path)
+        expected_local = _versioned_bgi_path(_local_bgi_cache_path(gcs_path), _ID)
 
         # Mock fsspec to simulate download
         mock_fs = MagicMock()
+        mock_fs.info.return_value = dict(_INFO)
         mock_fs.get = MagicMock()
 
         with patch("fsspec.filesystem", return_value=mock_fs):
@@ -75,16 +81,22 @@ class TestBGIMemoryCache:
         """Test that cached paths are reused without re-downloading."""
         gcs_path = "gs://bucket/test.bgi"
         monkeypatch.setenv("LAZYBGEN_BGI_CACHE_DIR", str(tmp_path))
-        expected_local = _local_bgi_cache_path(gcs_path)
+        expected_local = _versioned_bgi_path(_local_bgi_cache_path(gcs_path), _ID)
 
-        # Create existing cached BGI file
+        # Create the cached BGI file of the version the remote still holds
         os.makedirs(os.path.dirname(expected_local), exist_ok=True)
         with open(expected_local, "w") as f:
             f.write("dummy content")
 
-        # First call - should reuse the cached file, no download
-        result1 = ensure_local_bgi(gcs_path, backend="fsspec")
-        assert result1 == expected_local
+        # First call - should reuse the cached file after one metadata lookup,
+        # no download
+        with patch("fsspec.filesystem") as mock_fs_factory:
+            mock_fs = MagicMock()
+            mock_fs.info.return_value = {"size": 13, "etag": "e1"}
+            mock_fs_factory.return_value = mock_fs
+            result1 = ensure_local_bgi(gcs_path, backend="fsspec")
+            assert result1 == expected_local
+            mock_fs.get.assert_not_called()
 
         # Second call - should use memory cache, no download
         with patch("fsspec.filesystem") as mock_fs_factory:
@@ -128,10 +140,11 @@ class TestBGIDownload:
         """Test that download retries on failure."""
         gcs_path = "gs://bucket/test.bgi"
         monkeypatch.setenv("LAZYBGEN_BGI_CACHE_DIR", str(tmp_path))
-        expected_local = _local_bgi_cache_path(gcs_path)
+        expected_local = _versioned_bgi_path(_local_bgi_cache_path(gcs_path), _ID)
 
         # Mock fsspec.filesystem to fail twice then succeed
         mock_fs = MagicMock()
+        mock_fs.info.return_value = dict(_INFO)
         mock_fs.get = MagicMock(
             side_effect=[
                 Exception("Network error"),
@@ -290,6 +303,9 @@ def test_ensure_local_bgi_failed_download_leaves_no_partial(tmp_path, monkeypatc
     remote.clear_bgi_cache()
 
     class _BoomFS:
+        def info(self, path):
+            return {"size": 13, "etag": "e1"}
+
         def get(self, src, dst):
             # Simulate a download that writes some bytes then fails partway.
             with open(dst, "wb") as fh:
@@ -299,8 +315,8 @@ def test_ensure_local_bgi_failed_download_leaves_no_partial(tmp_path, monkeypatc
     monkeypatch.setattr(fsspec, "filesystem", lambda scheme, **kw: _BoomFS())
 
     url = "gs://bucket/data.bgen.bgi"
-    final = remote._local_bgi_cache_path(url)
-    with pytest.raises(RuntimeError):
+    final = remote._versioned_bgi_path(remote._local_bgi_cache_path(url), "size=13|etag=e1")
+    with pytest.raises(RuntimeError, match="simulated mid-download failure"):
         remote.ensure_local_bgi(url, backend="fsspec")
 
     # The final cache path must not exist (no partial caching), and no leftover
@@ -323,6 +339,9 @@ def test_ensure_local_bgi_successful_download_is_atomic(tmp_path, monkeypatch):
     seen_targets = []
 
     class _OkFS:
+        def info(self, path):
+            return {"size": 11, "etag": "e1"}
+
         def get(self, src, dst):
             # The download target must be a temp file, never the final path.
             seen_targets.append(dst)
@@ -332,7 +351,7 @@ def test_ensure_local_bgi_successful_download_is_atomic(tmp_path, monkeypatch):
     monkeypatch.setattr(fsspec, "filesystem", lambda scheme, **kw: _OkFS())
 
     url = "gs://bucket/data.bgen.bgi"
-    final = remote._local_bgi_cache_path(url)
+    final = remote._versioned_bgi_path(remote._local_bgi_cache_path(url), "size=11|etag=e1")
     result = remote.ensure_local_bgi(url, backend="fsspec")
 
     assert result == final
@@ -342,3 +361,179 @@ def test_ensure_local_bgi_successful_download_is_atomic(tmp_path, monkeypatch):
     # fs.get wrote to a temp file, not directly to the final path.
     assert seen_targets and all(t != final for t in seen_targets)
     assert all(os.path.basename(t).startswith(".tmp-") for t in seen_targets)
+
+
+def _fake_fs(info, payload):
+    calls = []
+
+    class FS:
+        def info(self, path):
+            return dict(info)
+
+        def get(self, src, dst):
+            calls.append(src)
+            with open(dst, "wb") as fh:
+                fh.write(payload)
+
+    return FS(), calls
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_cached_index_from_another_version_is_fetched_again(tmp_path, monkeypatch, legacy):
+    """An index replaced in the bucket since it was cached (or cached under the
+    old unversioned name) is downloaded again, and the old copy removed; the
+    next process reuses the new one after one metadata lookup."""
+    import fsspec
+
+    from lazybgen import remote
+
+    monkeypatch.setenv("LAZYBGEN_BGI_CACHE_DIR", str(tmp_path))
+    remote.clear_bgi_cache()
+    url = "gs://bucket/replaced.bgi"
+    base = remote._local_bgi_cache_path(url)
+    old = base if legacy else remote._versioned_bgi_path(base, "size=5|etag=old")
+    with open(old, "wb") as fh:
+        fh.write(b"stale")
+    fs, calls = _fake_fs({"size": 5, "etag": "new"}, b"fresh")
+    monkeypatch.setattr(fsspec, "filesystem", lambda scheme, **kw: fs)
+
+    path = remote.ensure_local_bgi(url, backend="fsspec")
+    assert path == remote._versioned_bgi_path(base, "size=5|etag=new")
+    assert calls == [url]
+    with open(path, "rb") as fh:
+        assert fh.read() == b"fresh"
+
+    remote.clear_bgi_cache()
+    assert remote.ensure_local_bgi(url, backend="fsspec") == path
+    assert calls == [url]
+
+
+def test_both_transports_agree_on_an_objects_identity():
+    """obstore's head and gcsfs's info describe one GCS object the same way, so
+    switching transport (a forked worker falls back to fsspec) reuses the cache."""
+    from lazybgen.remote import _fsspec_fingerprint, object_fingerprint
+
+    via_obstore = object_fingerprint(13, "1712345678901234", '"abc"')
+    via_gcsfs = _fsspec_fingerprint({"size": 13, "generation": "1712345678901234", "etag": "CNbc"})
+    assert via_obstore == via_gcsfs
+    via_s3fs = _fsspec_fingerprint({"size": 13, "ETag": '"abc"'})
+    assert via_s3fs == object_fingerprint(13, None, '"abc"')
+
+
+def test_an_s3_null_version_does_not_hide_a_replacement():
+    from lazybgen.remote import _fsspec_fingerprint
+
+    before = _fsspec_fingerprint({"size": 13, "VersionId": "null", "ETag": '"a"'})
+    after = _fsspec_fingerprint({"size": 13, "VersionId": "null", "ETag": '"b"'})
+    assert before != after
+
+
+def test_an_fsspec_download_of_an_object_replaced_meanwhile_is_not_published(tmp_path, monkeypatch):
+    import fsspec
+
+    from lazybgen import remote
+
+    monkeypatch.setenv("LAZYBGEN_BGI_CACHE_DIR", str(tmp_path))
+    remote.clear_bgi_cache()
+    infos = iter([{"size": 5, "etag": "a"}, {"size": 5, "etag": "b"}] * 3)
+
+    class FS:
+        def info(self, path):
+            return next(infos)
+
+        def get(self, src, dst):
+            with open(dst, "wb") as fh:
+                fh.write(b"bytes")
+
+    monkeypatch.setattr(fsspec, "filesystem", lambda scheme, **kw: FS())
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    with pytest.raises(RuntimeError, match="changed during the download"):
+        remote.ensure_local_bgi("gs://bucket/moving.bgi", backend="fsspec")
+    assert not [e for e in os.listdir(tmp_path) if e.endswith(".bgi")]
+
+
+def test_a_recent_other_version_is_kept(tmp_path, monkeypatch):
+    """Another job's just-published version may be about to be opened."""
+    import fsspec
+
+    from lazybgen import remote
+
+    monkeypatch.setenv("LAZYBGEN_BGI_CACHE_DIR", str(tmp_path))
+    remote.clear_bgi_cache()
+    url = "gs://bucket/two.bgi"
+    base = remote._local_bgi_cache_path(url)
+    recent = remote._versioned_bgi_path(base, "size=5|etag=other")
+    old = remote._versioned_bgi_path(base, "size=5|etag=old")
+    for path in (recent, old):
+        with open(path, "wb") as fh:
+            fh.write(b"x")
+    os.utime(old, (1, 1))
+    fs, _ = _fake_fs({"size": 5, "etag": "new"}, b"fresh")
+    monkeypatch.setattr(fsspec, "filesystem", lambda scheme, **kw: fs)
+    remote.ensure_local_bgi(url, backend="fsspec")
+    assert os.path.exists(recent) and not os.path.exists(old)
+
+
+def test_a_long_session_sees_a_replaced_index(tmp_path, monkeypatch):
+    """Past the recheck interval, the next open checks the bucket again."""
+    import fsspec
+
+    from lazybgen import remote
+
+    monkeypatch.setenv("LAZYBGEN_BGI_CACHE_DIR", str(tmp_path))
+    remote.clear_bgi_cache()
+    info = {"size": 5, "etag": "a"}
+
+    class FS:
+        def info(self, path):
+            return dict(info)
+
+        def get(self, src, dst):
+            with open(dst, "wb") as fh:
+                fh.write(info["etag"].encode() * 5)
+
+    monkeypatch.setattr(fsspec, "filesystem", lambda scheme, **kw: FS())
+    url = "gs://bucket/live.bgi"
+    first = remote.ensure_local_bgi(url, backend="fsspec")
+    info["etag"] = "b"
+    assert remote.ensure_local_bgi(url, backend="fsspec") == first  # within the interval
+    monkeypatch.setattr(remote, "_BGI_RECHECK_SECONDS", 0.0)
+    second = remote.ensure_local_bgi(url, backend="fsspec")
+    assert second != first
+    with open(second, "rb") as fh:
+        assert fh.read() == b"bbbbb"
+
+
+def test_a_cache_hit_marks_the_version_in_use(tmp_path, monkeypatch):
+    import fsspec
+
+    from lazybgen import remote
+
+    monkeypatch.setenv("LAZYBGEN_BGI_CACHE_DIR", str(tmp_path))
+    remote.clear_bgi_cache()
+    url = "gs://bucket/used.bgi"
+    path = remote._versioned_bgi_path(remote._local_bgi_cache_path(url), "size=5|etag=a")
+    with open(path, "wb") as fh:
+        fh.write(b"x")
+    os.utime(path, (1, 1))
+    fs, calls = _fake_fs({"size": 5, "etag": "a"}, b"x")
+    monkeypatch.setattr(fsspec, "filesystem", lambda scheme, **kw: fs)
+    assert remote.ensure_local_bgi(url, backend="fsspec") == path
+    assert not calls and os.path.getmtime(path) > 1e9
+
+
+def test_permanent_errors_include_gcsfs_forbidden_and_rustls_certificates():
+    from lazybgen.remote import _is_permanent_error
+
+    assert _is_permanent_error(OSError("Forbidden: bucket/file.bgen.bgi\nno access"))
+    assert _is_permanent_error(RuntimeError("Generic error: InvalidCertificate(UnknownIssuer)"))
+    assert not _is_permanent_error(OSError("Connection reset by peer"))
+
+
+def test_a_long_index_name_keeps_the_cache_file_name_short():
+    from lazybgen.remote import _local_bgi_cache_path, _versioned_bgi_path
+
+    url = "gs://bucket/" + "x" * 240 + ".bgen.bgi"
+    path = _versioned_bgi_path(_local_bgi_cache_path(url), "size=1;etag=a")
+    assert len(os.path.basename(path).encode()) <= 255
+    assert path.endswith(".bgen.bgi")

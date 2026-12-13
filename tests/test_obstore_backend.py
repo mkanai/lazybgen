@@ -463,3 +463,25 @@ def test_a_fork_before_any_read_leaves_obstore_usable(monkeypatch):
 
 def test_environment_is_not_leaked_between_tests():
     assert "LAZYBGEN_REMOTE_BACKEND" not in os.environ
+
+
+def test_the_default_project_follows_a_changed_environment(monkeypatch):
+    # The resolved project is cached per configuration, not per credentials
+    # file alone: changing the project variable resolves again.
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "first-project")
+    got = translate_storage_options("gs", {"requester_pays": True})
+    assert got["client_options"]["default_headers"]["x-goog-user-project"] == "first-project"
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "second-project")
+    got = translate_storage_options("gs", {"requester_pays": True})
+    assert got["client_options"]["default_headers"]["x-goog-user-project"] == "second-project"
+
+
+def test_the_default_project_follows_a_changed_gcloud_configuration(monkeypatch, tmp_path):
+    config = tmp_path / "configurations" / "config_default"
+    config.parent.mkdir()
+    (tmp_path / "active_config").write_text("default")
+    config.write_text("[core]\nproject = a\n")
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
+    before = obstore_backend._project_cache_key()
+    os.utime(config, ns=(1, 1))
+    assert obstore_backend._project_cache_key() != before
