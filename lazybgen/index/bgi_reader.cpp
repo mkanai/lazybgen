@@ -4,6 +4,7 @@
 
 #include <utility>
 #include <algorithm>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -35,6 +36,20 @@ class StmtFinalizer {
     }
     StmtFinalizer(const StmtFinalizer&) = delete;
     StmtFinalizer& operator=(const StmtFinalizer&) = delete;
+
+   private:
+    sqlite3_stmt* stmt_;
+};
+
+// Resets a cached statement on every exit path, including a throw from the
+// caller's row visitor, so a statement left mid-step never keeps its read
+// transaction (and the SHARED lock on the .bgi) open after the query.
+class StmtResetter {
+   public:
+    explicit StmtResetter(sqlite3_stmt* stmt) : stmt_(stmt) {}
+    ~StmtResetter() { sqlite3_reset(stmt_); }
+    StmtResetter(const StmtResetter&) = delete;
+    StmtResetter& operator=(const StmtResetter&) = delete;
 
    private:
     sqlite3_stmt* stmt_;
@@ -80,6 +95,8 @@ class BgiReader::Impl {
         // Finalize prepared statements
         if (stmt_by_region_)
             sqlite3_finalize(stmt_by_region_);
+        if (stmt_count_region_)
+            sqlite3_finalize(stmt_count_region_);
 
         // Close database
         if (db_)
@@ -88,7 +105,7 @@ class BgiReader::Impl {
 
     std::vector<VariantInfo> query_region(const std::string& chromosome, uint32_t start_pos,
                                           uint32_t end_pos) {
-        read_lock lock(mutex_);
+        write_lock lock(mutex_);  // a cached statement: one user at a time
 
         // Query database directly without cache
         sqlite3_reset(stmt_by_region_);
@@ -97,6 +114,95 @@ class BgiReader::Impl {
         sqlite3_bind_int64(stmt_by_region_, 3, static_cast<sqlite3_int64>(end_pos));
 
         return execute_query(stmt_by_region_);
+    }
+
+    // Rows query_region would return, counted with the same WHERE clause.
+    size_t count_region(const std::string& chromosome, uint32_t start_pos, uint32_t end_pos) {
+        write_lock lock(mutex_);  // a cached statement: one user at a time
+
+        // Cached like stmt_by_region_: preparing it per call costs more than the
+        // count itself for a small region. Prepared on first use rather than
+        // at open, so a reader that never streams a region does not pay it.
+        if (!stmt_count_region_ &&
+            sqlite3_prepare_v2(db_,
+                               "SELECT COUNT(*) FROM Variant "
+                               "WHERE chromosome = ? AND position >= ? AND position <= ?",
+                               -1, &stmt_count_region_, nullptr) != SQLITE_OK) {
+            stmt_count_region_ = nullptr;
+            throw std::runtime_error("Failed to prepare region count query: " +
+                                     std::string(sqlite3_errmsg(db_)));
+        }
+        sqlite3_stmt* stmt = stmt_count_region_;
+        sqlite3_reset(stmt);
+        StmtResetter resetter(stmt);
+        sqlite3_bind_text(stmt, 1, chromosome.c_str(), -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(start_pos));
+        sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(end_pos));
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            throw std::runtime_error("Region count query failed: " + std::string(sqlite3_errmsg(db_)));
+        }
+        return static_cast<size_t>(sqlite3_column_int64(stmt, 0));
+    }
+
+    // Whether SQLite answers the region query (and its count) from an index
+    // bounded on both chromosome and position rather than by scanning the
+    // table or a whole chromosome. bgenix
+    // indexes have one (their primary key); a table without one makes the count
+    // a second full scan. Decided once from the query plan.
+    bool region_query_uses_index() {
+        std::call_once(region_plan_once_, [this]() {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(db_,
+                                   "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM Variant "
+                                   "WHERE chromosome = ? AND position >= ? AND position <= ?",
+                                   -1, &stmt, nullptr) != SQLITE_OK) {
+                region_uses_index_ = false;
+                return;
+            }
+            StmtFinalizer finalizer(stmt);
+            // A SEARCH on chromosome alone still visits the whole chromosome,
+            // and one on position alone the whole range on every chromosome,
+            // so both the chromosome equality and the position bounds must be in it.
+            bool bounded = false;
+            bool scanned = false;
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                const unsigned char* detail = sqlite3_column_text(stmt, 3);
+                if (!detail) continue;
+                const std::string d(reinterpret_cast<const char*>(detail));
+                if (d.rfind("SEARCH", 0) == 0 && d.find("chromosome=") != std::string::npos &&
+                    d.find("position>") != std::string::npos) {
+                    bounded = true;
+                }
+                if (d.rfind("SCAN", 0) == 0) scanned = true;
+            }
+            region_uses_index_ = bounded && !scanned;
+        });
+        return region_uses_index_;
+    }
+
+    // query_region's rows, in its order, handed to fn one at a time.
+    bool for_each_in_region(const std::string& chromosome, uint32_t start_pos, uint32_t end_pos,
+                            const std::function<bool(VariantInfo&)>& fn) {
+        write_lock lock(mutex_);  // a cached statement: one user at a time
+
+        sqlite3_reset(stmt_by_region_);
+        sqlite3_bind_text(stmt_by_region_, 1, chromosome.c_str(), -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt_by_region_, 2, static_cast<sqlite3_int64>(start_pos));
+        sqlite3_bind_int64(stmt_by_region_, 3, static_cast<sqlite3_int64>(end_pos));
+        StmtResetter resetter(stmt_by_region_);
+
+        int rc;
+        while ((rc = sqlite3_step(stmt_by_region_)) == SQLITE_ROW) {
+            VariantInfo info;
+            read_row(stmt_by_region_, info);
+            if (!fn(info)) {
+                return false;
+            }
+        }
+        if (rc != SQLITE_DONE) {
+            throw std::runtime_error("Query execution failed: " + std::string(sqlite3_errmsg(db_)));
+        }
+        return true;
     }
 
     size_t get_variant_count() {
@@ -123,22 +229,41 @@ class BgiReader::Impl {
     std::vector<VariantInfo> get_all_variants() {
         read_lock lock(mutex_);
 
-        // Query all variants in one go
-        const char* query =
-            "SELECT file_start_position, size_in_bytes, chromosome, position, "
-            "rsid, number_of_alleles, allele1, allele2 "
-            "FROM Variant "
-            "ORDER BY file_start_position";
-
+        // Read the rows in storage order and order them by file offset here: no
+        // index covers file_start_position, so ORDER BY in the query would
+        // make sqlite copy every row into a temporary sorter first.
         sqlite3_stmt* stmt;
-        if (sqlite3_prepare_v2(db_, query, -1, &stmt, nullptr) != SQLITE_OK) {
+        if (sqlite3_prepare_v2(db_, kAllVariantsQuery, -1, &stmt, nullptr) != SQLITE_OK) {
             throw std::runtime_error("Failed to prepare all variants query");
         }
         StmtFinalizer finalizer(stmt);  // finalize on every path (incl. throw)
 
-        // Worth the extra scan here: this path reads every row anyway, and the
-        // reservation saves re-moving every string as the vector grows.
-        return execute_query(stmt, variant_count());
+        std::vector<VariantInfo> results = execute_query(stmt);
+        sort_by_file_offset(results);
+        return results;
+    }
+
+    bool for_each_variant_in_storage_order(const std::function<bool(VariantInfo&)>& fn) {
+        read_lock lock(mutex_);
+
+        sqlite3_stmt* stmt;
+        if (sqlite3_prepare_v2(db_, kAllVariantsQuery, -1, &stmt, nullptr) != SQLITE_OK) {
+            throw std::runtime_error("Failed to prepare all variants query");
+        }
+        StmtFinalizer finalizer(stmt);
+
+        int rc;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            VariantInfo info;
+            read_row(stmt, info);
+            if (!fn(info)) {
+                return false;
+            }
+        }
+        if (rc != SQLITE_DONE) {
+            throw std::runtime_error("Query execution failed: " + std::string(sqlite3_errmsg(db_)));
+        }
+        return true;
     }
 
     std::vector<VariantInfo> find_variants_by_filter(const std::string& chromosome,
@@ -313,10 +438,55 @@ class BgiReader::Impl {
         }
     }
 
+    // Every row of the index, in the table's storage order (its primary key).
+    static constexpr const char* kAllVariantsQuery =
+        "SELECT file_start_position, size_in_bytes, chromosome, position, "
+        "rsid, number_of_alleles, allele1, allele2 "
+        "FROM Variant";
+
+    // Order rows by file offset, keeping the storage order among equal offsets.
+    // The storage order is normally the file order already, so this is usually
+    // just the check.
+    static void sort_by_file_offset(std::vector<VariantInfo>& rows) {
+        const auto by_offset = [](const VariantInfo& a, const VariantInfo& b) {
+            return a.file_offset < b.file_offset;
+        };
+        if (!std::is_sorted(rows.begin(), rows.end(), by_offset)) {
+            std::stable_sort(rows.begin(), rows.end(), by_offset);
+        }
+    }
+
     // reserve_hint is the caller's expected row count. Growing a vector of
     // VariantInfo re-moves every string in it at each reallocation, so a whole
     // index scan is worth sizing up front; an over- or under-estimate is only a
     // sizing hint and stays correct either way.
+    // Copy one result row (the column order every variant query selects) into info.
+    static void read_row(sqlite3_stmt* stmt, VariantInfo& info) {
+        // Extract data from columns
+        info.file_offset = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+        info.variant_size = static_cast<uint32_t>(sqlite3_column_int(stmt, 1));
+
+        const char* chr = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+        if (chr)
+            info.chromosome = chr;
+
+        info.position = static_cast<uint32_t>(sqlite3_column_int(stmt, 3));
+
+        const char* rsid = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
+        if (rsid)
+            info.rsid = rsid;
+
+        info.n_alleles = static_cast<uint16_t>(sqlite3_column_int(stmt, 5));
+
+        const char* allele1 = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 6));
+        if (allele1)
+            info.allele1 = allele1;
+
+        const char* allele2 = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 7));
+        if (allele2)
+            info.allele2 = allele2;
+    }
+
     std::vector<VariantInfo> execute_query(sqlite3_stmt* stmt, size_t reserve_hint = 0) {
         std::vector<VariantInfo> results;
         if (reserve_hint > 0) {
@@ -326,31 +496,7 @@ class BgiReader::Impl {
         int rc;
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             VariantInfo info;
-
-            // Extract data from columns
-            info.file_offset = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
-            info.variant_size = static_cast<uint32_t>(sqlite3_column_int(stmt, 1));
-
-            const char* chr = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-            if (chr)
-                info.chromosome = chr;
-
-            info.position = static_cast<uint32_t>(sqlite3_column_int(stmt, 3));
-
-            const char* rsid = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
-            if (rsid)
-                info.rsid = rsid;
-
-            info.n_alleles = static_cast<uint16_t>(sqlite3_column_int(stmt, 5));
-
-            const char* allele1 = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 6));
-            if (allele1)
-                info.allele1 = allele1;
-
-            const char* allele2 = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 7));
-            if (allele2)
-                info.allele2 = allele2;
-
+            read_row(stmt, info);
             results.push_back(std::move(info));
         }
 
@@ -368,6 +514,9 @@ class BgiReader::Impl {
 
     // Prepared statements
     sqlite3_stmt* stmt_by_region_ = nullptr;
+    sqlite3_stmt* stmt_count_region_ = nullptr;
+    bool region_uses_index_ = false;
+    std::once_flag region_plan_once_;
 
     // Thread safety
     mutable mutex_type mutex_;
@@ -391,6 +540,25 @@ std::vector<VariantInfo> BgiReader::query_region(const std::string& chromosome, 
 
 std::vector<VariantInfo> BgiReader::get_all_variants() {
     return pimpl_->get_all_variants();
+}
+
+size_t BgiReader::count_region(const std::string& chromosome, uint32_t start_pos,
+                               uint32_t end_pos) {
+    return pimpl_->count_region(chromosome, start_pos, end_pos);
+}
+
+bool BgiReader::region_query_uses_index() {
+    return pimpl_->region_query_uses_index();
+}
+
+bool BgiReader::for_each_in_region(const std::string& chromosome, uint32_t start_pos,
+                                   uint32_t end_pos,
+                                   const std::function<bool(VariantInfo&)>& fn) {
+    return pimpl_->for_each_in_region(chromosome, start_pos, end_pos, fn);
+}
+
+bool BgiReader::for_each_variant_in_storage_order(const std::function<bool(VariantInfo&)>& fn) {
+    return pimpl_->for_each_variant_in_storage_order(fn);
 }
 
 size_t BgiReader::get_variant_count() {

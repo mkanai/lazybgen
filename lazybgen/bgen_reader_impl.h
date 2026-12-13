@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "decompress/decompressor.h"
+#include "format/genotype_parser.h"  // ColumnStats
 #include "format/variant_parser.h"
 #include "index/bgi_reader.h"
 #include "io/reader_interface.h"
@@ -71,6 +71,15 @@ size_t default_num_threads();
 size_t cgroup_cpu_limit_from(const std::string& mountinfo_path, const std::string& cgroup_path,
                              const std::string& prefix);
 
+// Called by the streaming decodes on the calling thread once every row's
+// metadata is known, while the workers may still be decoding. It runs on the
+// thread that called the decode, so it may use the interpreter if that thread
+// holds the GIL. It must not throw.
+using MetadataReadyFn = void (*)(void* context, const std::vector<VariantMetadata>& metadata);
+
+// Progress hook for streamed remote block decodes; see set_progress_hook.
+using ProgressHookFn = int (*)(void* context, size_t decoded);
+
 class BgenReaderImpl {
    public:
     /**
@@ -81,11 +90,16 @@ class BgenReaderImpl {
      * @param storage_options Borrowed dict of kwargs for a remote FileSystem
      * @param remote_transport Which remote transport serves the reads,
      *        "fsspec" or "obstore"; ignored for a local file
+     * @param skip_embedded_sample_ids The caller takes its sample IDs from a
+     *        .sample file: a remote reader does not fetch the embedded block
+     *        (its size and count are still checked), and close() releases the
+     *        file instead of keeping it for IDs nobody will ask for
      * @throws std::runtime_error if files cannot be opened
      */
     BgenReaderImpl(const std::string& filename, const std::string& bgi_filename,
                    PyObject* storage_options = nullptr,
-                   const std::string& remote_transport = "fsspec");
+                   const std::string& remote_transport = "fsspec",
+                   bool skip_embedded_sample_ids = false);
 
     /**
      * Destructor
@@ -136,13 +150,32 @@ class BgenReaderImpl {
                                                            size_t n);
 
     /**
-     * Read and decompress variant genotype data
+     * Read, inflate, and decode one variant on the calling thread: the
+     * per-variant (serial) loop and single-variant loads. The record is
+     * inflated into a scratch buffer the reader keeps between calls, so a
+     * load of many variants allocates nothing per variant.
      *
-     * @param metadata Variant metadata
-     * @return Unique pointer to decompressed genotype data
+     * With sample_indices null, all n_samples dosages are written to out;
+     * otherwise the n_indices requested samples are, and every index must
+     * already be in [0, n_samples) (BgenReader._validate_sample_indices
+     * checks them once per load; the kernels do not). Overloaded on output
+     * precision; the double output is the exact widening of the float one.
+     *
+     * @param metadata Variant metadata (BGI-sourced; variant_size is the record size)
+     * @param sample_indices Requested samples, or null for all
+     * @param n_indices Number of requested samples (ignored when sample_indices is null)
+     * @param out Output column
+     * @return Range and missing-call summary of the values written, as the
+     *         decode kernel gathered it in the same pass; valid is false for
+     *         the kernels that gather none (full-sample v1.1 and 32-bit
+     *         unphased), which this does not scan for
      */
-    std::unique_ptr<::lazybgen::bgen::decompress::DecompressedData> read_variant_genotypes(
-        const VariantMetadata& metadata);
+    ::lazybgen::bgen::ColumnStats decode_variant(const VariantMetadata& metadata,
+                                                 const int* sample_indices, int n_indices,
+                                                 float* out);
+    ::lazybgen::bgen::ColumnStats decode_variant(const VariantMetadata& metadata,
+                                                 const int* sample_indices, int n_indices,
+                                                 double* out);
 
     /**
      * Batched parallel read + decode of an unfiltered (all-samples) block of
@@ -163,6 +196,97 @@ class BgenReaderImpl {
                                     size_t out_stride, size_t num_threads);
     void read_decode_block_parallel(const VariantMetadata* block, size_t n_variants, double* out,
                                     size_t out_stride, size_t num_threads);
+
+    /**
+     * Whether the open file can hand out every record in place (a memory-mapped
+     * local file), which read_decode_all_streaming requires.
+     */
+    bool supports_streaming_decode() const;
+
+    /**
+     * Whether a multi-variant block decode streams its records over a remote
+     * transport (a window of requests, each decoded as it lands) rather than
+     * fetching them in batches first. A streamed block is best passed whole:
+     * splitting it drains the window at every split.
+     */
+    bool streams_ranges() const;
+
+    /**
+     * An interrupt that ended the last remote read, set aside to be raised as
+     * itself (a new reference to the exception, as void*), or null.
+     */
+    void* take_pending_interrupt();
+
+    /**
+     * Decode every variant of the index into a column-major output, all
+     * samples, overlapping the index scan with the decode: the calling thread
+     * steps the index rows (in file order) while the workers decode the rows
+     * already read. Requires supports_streaming_decode(). n_variants is the
+     * index's row count and sizes out (out_stride elements per variant).
+     *
+     * When on_metadata is given, it is called once with the complete metadata
+     * on the calling thread as soon as the scan finishes (for an index whose
+     * storage order is not the file order, once the rows are in file order),
+     * before that thread joins the decode, so work on the metadata overlaps
+     * the workers' decode. Each variant is decoded once either way.
+     * The region and row variants below take it the same way.
+     *
+     * @return The rows' metadata, identical to build_metadata_from_index over
+     *         bgi.get_all_variants()
+     */
+    std::vector<VariantMetadata> read_decode_all_streaming(index::BgiReader& bgi, size_t n_variants,
+                                                           float* out, size_t out_stride,
+                                                           size_t num_threads,
+                                                           MetadataReadyFn on_metadata = nullptr,
+                                                           void* context = nullptr);
+    std::vector<VariantMetadata> read_decode_all_streaming(index::BgiReader& bgi, size_t n_variants,
+                                                           double* out, size_t out_stride,
+                                                           size_t num_threads,
+                                                           MetadataReadyFn on_metadata = nullptr,
+                                                           void* context = nullptr);
+
+    /**
+     * Decode the rows of bgi.query_region(chromosome, start_pos, end_pos), all
+     * samples, in that order, while the calling thread is still stepping them.
+     * Requires supports_streaming_decode(). n_variants is
+     * bgi.count_region(chromosome, start_pos, end_pos) and sizes out.
+     *
+     * @return The rows' metadata, identical to build_metadata_from_index over
+     *         the same rows
+     */
+    std::vector<VariantMetadata> read_decode_region_streaming(index::BgiReader& bgi,
+                                                              const std::string& chromosome,
+                                                              uint32_t start_pos, uint32_t end_pos,
+                                                              size_t n_variants, float* out,
+                                                              size_t out_stride, size_t num_threads,
+                                                              MetadataReadyFn on_metadata = nullptr,
+                                                              void* context = nullptr);
+    std::vector<VariantMetadata> read_decode_region_streaming(index::BgiReader& bgi,
+                                                              const std::string& chromosome,
+                                                              uint32_t start_pos, uint32_t end_pos,
+                                                              size_t n_variants, double* out,
+                                                              size_t out_stride, size_t num_threads,
+                                                              MetadataReadyFn on_metadata = nullptr,
+                                                              void* context = nullptr);
+
+    /**
+     * Decode the given index rows, all samples, in their order, overlapping
+     * the metadata build and record lookup with the decode. Requires
+     * supports_streaming_decode().
+     *
+     * @return The rows' metadata, identical to build_metadata_from_index(infos,
+     *         n_variants)
+     */
+    std::vector<VariantMetadata> read_decode_rows_streaming(const index::VariantInfo* infos,
+                                                            size_t n_variants, float* out,
+                                                            size_t out_stride, size_t num_threads,
+                                                            MetadataReadyFn on_metadata = nullptr,
+                                                            void* context = nullptr);
+    std::vector<VariantMetadata> read_decode_rows_streaming(const index::VariantInfo* infos,
+                                                            size_t n_variants, double* out,
+                                                            size_t out_stride, size_t num_threads,
+                                                            MetadataReadyFn on_metadata = nullptr,
+                                                            void* context = nullptr);
 
     /**
      * Sample-filtered (cohort) counterpart of read_decode_block_parallel. Each
@@ -207,6 +331,16 @@ class BgenReaderImpl {
      * @param n Number of threads (0 = default_num_threads(), the CPUs the job may use)
      */
     void set_num_threads(size_t n);
+
+    /**
+     * Progress hook for streamed remote block decodes (streams_ranges()):
+     * called on the calling thread with the number of variants decoded so far,
+     * as it grows and once more at the end with the block's size. A nonzero
+     * return stops the decode with an error. Null clears it. Other decode
+     * paths ignore it.
+     */
+    using ProgressHook = ProgressHookFn;
+    void set_progress_hook(ProgressHook hook, void* context);
 
     /**
      * Size the remote readahead block (in bytes) to the access pattern.

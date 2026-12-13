@@ -86,17 +86,22 @@ def _check(path, columns, bits, num_threads):
             got, _ = reader.load_variants(dtype=dtype)
             stats = reader.last_dosage_stats
             assert (_bits(got) == _bits(want)).all(), f"values differ ({np.dtype(dtype).name})"
-            # The block decode (two or more variants, more than one thread)
-            # returns the range with the values; the serial loop returns none.
-            if num_threads != 1 and n_variants > 1:
-                assert stats == _range(want)
-                # Every adjacent pair, so ranges narrower than [0, 2], ones
-                # with no missing call, and all-missing (inf, -inf) are seen.
-                for j in range(n_variants - 1):
-                    reader.load_variants(dtype=dtype, region_chrom="01", region_start=1000 + j, region_end=1001 + j)
-                    assert reader.last_dosage_stats == _range(want[:, j : j + 2]), f"pair {j}"
-            else:
-                assert stats is None
+            # Both the block decode and the serial loop return the range with
+            # the values.
+            assert stats == _range(want)
+            # Every adjacent pair, so ranges narrower than [0, 2], ones with no
+            # missing call, and all-missing (inf, -inf) are seen.
+            for j in range(n_variants - 1):
+                reader.load_variants(dtype=dtype, region_chrom="01", region_start=1000 + j, region_end=1001 + j)
+                assert reader.last_dosage_stats == _range(want[:, j : j + 2]), f"pair {j}"
+            # The sample-filtered kernels gather the range in their store loop
+            # too; a reversed order with repeats puts every sample in every
+            # lane position and the scalar tail.
+            n = want.shape[0]
+            idx = np.concatenate([np.arange(n)[::-1], np.arange(min(n, 5))]).astype(np.int32)
+            got, _ = reader.load_variants(dtype=dtype, sample_indices=idx)
+            assert (_bits(got) == _bits(want[idx])).all(), f"filtered values differ ({np.dtype(dtype).name})"
+            assert reader.last_dosage_stats == _range(want[idx])
 
 
 # Column lengths around the 8- and 16-lane vector widths, so the vector loop,

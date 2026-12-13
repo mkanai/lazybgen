@@ -51,9 +51,13 @@ def _create_progress_callback(show_progress: bool, total: int, desc: str = "Load
     # Update every 100 variants or at least every 1%
     update_freq = min(100, max(1, total // 100))
 
+    shown = [0]
+
     def callback(current):
-        # Only update progress bar at specified frequency
-        if current % update_freq == 0 or current >= total:
+        # Refresh once the count has moved by update_freq: a streamed remote
+        # load reports counts as variants finish, not every integer.
+        if current - shown[0] >= update_freq or current >= total:
+            shown[0] = current
             pbar.n = current
             pbar.refresh()
         if current >= total:
@@ -247,9 +251,11 @@ def load_bgen(
     try:
         # Process sample filtering if requested
         sample_indices = None
-        filtered_sample_ids = reader.samples
-
-        if sample_ids is not None:
+        if sample_ids is None:
+            # Checked now, so a bad .sample file still fails before the decode;
+            # a cached list's copy is left to run alongside the decode.
+            reader._defer_sample_list()
+        else:
             logger.info(f"Filtering BGEN to {len(sample_ids)} requested samples")
             sample_indices, filtered_sample_ids = reader.get_sample_indices(sample_ids)
 
@@ -302,6 +308,8 @@ def load_bgen(
             dtype=dtype,
             progress_callback=progress_callback,
         )
+        if sample_ids is None:
+            filtered_sample_ids = reader.samples
 
         # Check if we loaded any variants
         if dosages.size == 0 or dosages.shape[1] == 0:
@@ -316,10 +324,11 @@ def load_bgen(
         # Validate genotypes. The output dtype is validated as floating-point at
         # the reader boundary (BgenReader.load_variants), so by here the dosages
         # are guaranteed real-valued; only the value range needs checking.
-        # The block decode summarizes the values as it writes them, so prefer
-        # its answer; scanning the matrix here would re-read every byte of it
-        # from memory, which at biobank scale costs more than the decode did.
-        # The per-variant serial path reports nothing, and then we scan.
+        # The decode summarizes the values as it writes them, so prefer its
+        # answer; scanning the matrix here would re-read every byte of it from
+        # memory, which at biobank scale costs more than the decode did. When
+        # it reports nothing (another output dtype, or a serial load of data
+        # whose kernel does not gather it), we scan.
         stats = reader.last_dosage_stats
         max_allowed = _V11_MAX_DOSAGE
         if stats is None:
@@ -332,7 +341,7 @@ def load_bgen(
         # than scanning again.
         if has_nan:
             dosages, variant_info, filtered_sample_ids = handle_nan_values(
-                dosages, variant_info, filtered_sample_ids, nan_action
+                dosages, variant_info, filtered_sample_ids, nan_action, _has_nan=True
             )
 
         return dosages, variant_info, filtered_sample_ids

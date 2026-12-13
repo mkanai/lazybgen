@@ -22,8 +22,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cerrno>
 #include <cstring>
+#include <deque>
+#include <exception>
+#include <functional>
 #include <fstream>
 #include <sstream>
 #include <limits>
@@ -31,7 +36,6 @@
 #include <thread>
 
 #include "decompress/compression_utils.h"
-#include "decompress/decompressor_factory.h"
 
 namespace lazybgen {
 namespace io {
@@ -295,29 +299,32 @@ namespace decompress = ::lazybgen::bgen::decompress;
 namespace {
 
 // Filtered (sample-subset) decode of one already-decompressed variant into an
-// output column. Overloaded on output precision so the parallel filtered path
-// works for both dtypes: GenotypeParser::compute_dosages_filtered is float-only,
-// so the float overload writes straight into the column, while the double
-// overload decodes into a thread-local float scratch and widens (matching the
-// serial float32-scratch+cast path; output is its exact widening).
+// output column. Overloaded on output precision so the filtered paths work for
+// both dtypes: GenotypeParser::compute_dosages_filtered is float-only, so the
+// float overload writes straight into the column, while the double overload
+// decodes into a thread-local float scratch and widens (output is the exact
+// widening of the float decode). The kernel fills stats with the range of the
+// float values, which widening does not change.
 inline void filtered_decode_into(float* out_col, const uint8_t* buf, size_t size,
                                  ::lazybgen::bgen::LayoutType layout, uint32_t n_samples,
-                                 uint16_t n_alleles, const int* sample_indices, int n_indices) {
+                                 uint16_t n_alleles, const int* sample_indices, int n_indices,
+                                 ::lazybgen::bgen::ColumnStats* stats) {
     ::lazybgen::bgen::GenotypeParser::compute_dosages_filtered(
         buf, size, layout, ::lazybgen::bgen::CompressionType::None, n_samples, n_alleles,
-        sample_indices, n_indices, out_col);
+        sample_indices, n_indices, out_col, stats);
 }
 
 inline void filtered_decode_into(double* out_col, const uint8_t* buf, size_t size,
                                  ::lazybgen::bgen::LayoutType layout, uint32_t n_samples,
-                                 uint16_t n_alleles, const int* sample_indices, int n_indices) {
+                                 uint16_t n_alleles, const int* sample_indices, int n_indices,
+                                 ::lazybgen::bgen::ColumnStats* stats) {
     thread_local std::vector<float> scratch;
     if (static_cast<int>(scratch.size()) < n_indices) {
         scratch.resize(n_indices);
     }
     ::lazybgen::bgen::GenotypeParser::compute_dosages_filtered(
         buf, size, layout, ::lazybgen::bgen::CompressionType::None, n_samples, n_alleles,
-        sample_indices, n_indices, scratch.data());
+        sample_indices, n_indices, scratch.data(), stats);
     for (int k = 0; k < n_indices; ++k) {
         out_col[k] = static_cast<double>(scratch[k]);
     }
@@ -524,12 +531,11 @@ class BgenReaderImpl::Impl {
    public:
     // Constructor
     Impl(const std::string& filename, const std::string& bgi_filename,
-         PyObject* storage_options = nullptr, const std::string& remote_transport = "fsspec")
+         PyObject* storage_options = nullptr, const std::string& remote_transport = "fsspec",
+         bool skip_embedded_sample_ids = false)
         : filename_(filename),
           bgi_filename_(bgi_filename),
           file_reader_(),
-          bgi_reader_(),
-          decompressor_(),
           header_(),
           sample_ids_(),
           is_open_(false),
@@ -542,14 +548,12 @@ class BgenReaderImpl::Impl {
             // Read and parse header
             parse_header();
 
-            // Open BGI index
-            open_index();
-
-            // Read sample IDs if present
+            // Read sample IDs if present. A caller with a .sample file never
+            // uses the embedded ones, so their block is not even fetched; the
+            // discarded state is set first, so close() releases a remote reader
+            // whatever happens later in the caller's own setup.
+            embedded_ids_discarded_ = skip_embedded_sample_ids;
             read_sample_ids();
-
-            // Create default decompressor (sequential)
-            create_default_decompressor();
 
             is_open_ = true;
         } catch (const std::exception& e) {
@@ -599,29 +603,33 @@ class BgenReaderImpl::Impl {
         std::vector<VariantMetadata> out;
         out.reserve(n);
         for (size_t i = 0; i < n; ++i) {
-            const index::VariantInfo& info = infos[i];
-            // The reader trusts the BGI; only a zero record size is unusable
-            // (the one-GET read would fetch nothing), so guard against just that.
-            if (info.variant_size == 0) {
-                throw std::runtime_error("BGI entry has zero size_in_bytes at file offset " +
-                                         std::to_string(info.file_offset));
-            }
-            VariantMetadata md;
-            md.file_offset = info.file_offset;
-            md.variant_size = info.variant_size;
-            md.varid = info.varid;
-            md.rsid = info.rsid;
-            md.chromosome = info.chromosome;
-            md.position = info.position;
-            md.n_alleles = info.n_alleles;
-            md.alleles.reserve(2);
-            md.alleles.push_back(info.allele1);
-            md.alleles.push_back(info.allele2);
-            md.genotype_offset = 0;
-            md.genotype_length = 0;
-            out.push_back(std::move(md));
+            out.push_back(metadata_from_info(infos[i]));
         }
         return out;
+    }
+
+    // One BGI entry as decode-ready metadata (see build_metadata_from_index).
+    static VariantMetadata metadata_from_info(const index::VariantInfo& info) {
+        // The reader trusts the BGI; only a zero record size is unusable
+        // (the one-GET read would fetch nothing), so guard against just that.
+        if (info.variant_size == 0) {
+            throw std::runtime_error("BGI entry has zero size_in_bytes at file offset " +
+                                     std::to_string(info.file_offset));
+        }
+        VariantMetadata md;
+        md.file_offset = info.file_offset;
+        md.variant_size = info.variant_size;
+        md.varid = info.varid;
+        md.rsid = info.rsid;
+        md.chromosome = info.chromosome;
+        md.position = info.position;
+        md.n_alleles = info.n_alleles;
+        md.alleles.reserve(2);
+        md.alleles.push_back(info.allele1);
+        md.alleles.push_back(info.allele2);
+        md.genotype_offset = 0;
+        md.genotype_length = 0;
+        return md;
     }
 
     // Locate the genotype payload to decompress within [gdata, gdata + glen) and
@@ -668,66 +676,114 @@ class BgenReaderImpl::Impl {
         out_uncompressed = uncompressed_size;
     }
 
-    // Locate + decompress a single variant's genotype block out of a buffer that
-    // holds at least [gdata, gdata + glen). Backs the per-variant read path.
-    std::unique_ptr<decompress::DecompressedData> decompress_genotype_block(
-        const uint8_t* gdata, size_t glen, uint64_t file_offset, const std::string& varid) {
-        auto comp_type = static_cast<decompress::CompressionType>(header_.compression);
-        const uint8_t* data_ptr;
-        size_t compressed_size;
-        size_t uncompressed_size;
-        locate_genotype_payload(gdata, glen, comp_type, data_ptr, compressed_size,
-                                uncompressed_size);
-
-        decompress::CompressedVariant comp_variant(file_offset, data_ptr, compressed_size,
-                                                   uncompressed_size, comp_type);
-        comp_variant.variant_id = varid;
-
-        auto result = decompressor_->decompress(comp_variant);
-        return std::unique_ptr<decompress::DecompressedData>(
-            new decompress::DecompressedData(std::move(result)));
+    // Locate the compressed genotype payload of one whole record (the
+    // variant_size bytes at record): skip the ID block in place (its fields are
+    // never used; identity comes from the BGI), check the declared block fits
+    // the record, then strip the v1.2 D field as locate_genotype_payload does.
+    void locate_record_payload(const VariantMetadata& md, const uint8_t* record,
+                               decompress::CompressionType comp_type, const uint8_t*& out_ptr,
+                               size_t& out_compressed, size_t& out_uncompressed) const {
+        const size_t got = md.variant_size;
+        size_t goff;
+        uint32_t glen;
+        VariantParser::locate_genotype(record, got, static_cast<LayoutType>(header_.layout),
+                                       static_cast<CompressionType>(header_.compression),
+                                       header_.n_samples, goff, glen);
+        // Guard against a BGI size_in_bytes that understates the record (would
+        // otherwise read past the buffer). goff <= got after the locator.
+        if (glen > got - goff) {
+            throw std::runtime_error("Variant record smaller than BGI size_in_bytes for variant " +
+                                     md.varid);
+        }
+        locate_genotype_payload(record + goff, glen, comp_type, out_ptr, out_compressed,
+                                out_uncompressed);
     }
 
-    // Read variant genotypes. Metadata is BGI-sourced (variant_size known), so
-    // read the whole record in one range request and parse the ID block in-buffer
-    // to locate the genotype - a scattered remote read costs 1 GET/variant.
-    std::unique_ptr<decompress::DecompressedData> read_variant_genotypes(
-        const VariantMetadata& metadata) {
+    // Read one variant's record and inflate its genotype block into
+    // serial_scratch_, returning the decoded bytes; they stay valid until the
+    // next call. Backs the per-variant (serial) path. The scratch buffer (and,
+    // for a reader that cannot hand out views, the record buffer) is kept
+    // between calls, so a serial load allocates nothing per variant.
+    const uint8_t* inflate_variant(const VariantMetadata& metadata, size_t& size_out) {
         if (!is_open_) {
             throw std::runtime_error("BGEN file is not open");
         }
         // A memory-mapped reader hands the record back in place; every other
         // reader fills a buffer we own.
-        std::vector<uint8_t> buffer;
         const size_t got = metadata.variant_size;
         const uint8_t* record = file_reader_->view_at(metadata.file_offset, metadata.variant_size);
         if (!record) {
-            buffer.resize(metadata.variant_size);
-            if (file_reader_->read_at(metadata.file_offset, buffer.data(), metadata.variant_size) !=
-                got) {
+            serial_record_.resize(metadata.variant_size);
+            if (file_reader_->read_at(metadata.file_offset, serial_record_.data(),
+                                      metadata.variant_size) != got) {
                 // BGI-sourced metadata carries no varid, so identify the record
                 // by where it starts as well.
                 throw std::runtime_error("Failed to read complete variant record for variant " +
                                          metadata.varid + " at offset " +
                                          std::to_string(metadata.file_offset));
             }
-            record = buffer.data();
+            record = serial_record_.data();
         }
 
-        auto layout_type = static_cast<LayoutType>(header_.layout);
-        auto compression_type = static_cast<CompressionType>(header_.compression);
-        auto parse_result =
-            VariantParser::parse(record, got, layout_type, compression_type, header_.n_samples);
-        size_t goff = parse_result.first.genotype_offset;   // relative to record start
-        size_t glen = parse_result.first.genotype_length;
-        // Guard against a BGI size_in_bytes that understates the record (would
-        // otherwise read past the buffer).
-        if (goff + glen > got) {
-            throw std::runtime_error("Variant record smaller than BGI size_in_bytes for variant " +
-                                     metadata.varid);
+        const auto comp_type = static_cast<decompress::CompressionType>(header_.compression);
+        const uint8_t* data_ptr;
+        size_t compressed_size;
+        size_t expected_size;
+        locate_record_payload(metadata, record, comp_type, data_ptr, compressed_size,
+                              expected_size);
+        if (serial_scratch_size_ < expected_size) {
+            serial_scratch_.reset(new uint8_t[expected_size]);
+            serial_scratch_size_ = expected_size;
         }
-        return decompress_genotype_block(record + goff, glen, metadata.file_offset,
-                                         metadata.varid);
+        decompress::CompressionResult r;
+        if (comp_type == decompress::CompressionType::Zlib) {
+            r = decompress::decompress_zlib(data_ptr, compressed_size, serial_scratch_.get(),
+                                            expected_size);
+        } else if (comp_type == decompress::CompressionType::Zstd) {
+            r = decompress::decompress_zstd(data_ptr, compressed_size, serial_scratch_.get(),
+                                            expected_size);
+        } else {
+            r = decompress::CompressionResult(false, "Unsupported compression type");
+        }
+        const std::string where =
+            "Failed to decompress variant at offset " + std::to_string(metadata.file_offset) + ": ";
+        if (!r.success) {
+            throw std::runtime_error(where + r.error_message);
+        }
+        // The v1.2 D field (and the v1.1 fixed size) is the exact decoded size,
+        // so a mismatch means a malformed or truncated block.
+        if (r.bytes_processed != expected_size) {
+            throw std::runtime_error(where + "Decompressed size mismatch: expected " +
+                                     std::to_string(expected_size) + ", got " +
+                                     std::to_string(r.bytes_processed));
+        }
+        size_out = expected_size;
+        return serial_scratch_.get();
+    }
+
+    // Read, inflate, and decode one variant into out (see the public
+    // decode_variant), returning the summary the decode kernel gathered, which
+    // is invalid for a kernel that gathers none. Filtered decodes go through
+    // filtered_decode_into, the same step the parallel filtered block path
+    // takes.
+    template <typename T>
+    ::lazybgen::bgen::ColumnStats decode_variant(const VariantMetadata& metadata,
+                                                 const int* sample_indices, int n_indices,
+                                                 T* out) {
+        size_t size;
+        const uint8_t* buf = inflate_variant(metadata, size);
+        const auto layout = (header_.layout == 1) ? ::lazybgen::bgen::LayoutType::V11
+                                                  : ::lazybgen::bgen::LayoutType::V12;
+        ::lazybgen::bgen::ColumnStats fused;
+        if (sample_indices) {
+            filtered_decode_into(out, buf, size, layout, header_.n_samples, metadata.n_alleles,
+                                 sample_indices, n_indices, &fused);
+        } else {
+            ::lazybgen::bgen::GenotypeParser::compute_dosages_direct(
+                buf, size, layout, ::lazybgen::bgen::CompressionType::None, header_.n_samples,
+                metadata.n_alleles, out, &fused);
+        }
+        return fused;
     }
 
     // Range and missing-call summary for one decoded column, gathered while the
@@ -825,6 +881,17 @@ class BgenReaderImpl::Impl {
     }
 #endif  // LAZYBGEN_X86_AVX2
 
+    // A decoded column's summary: the decode kernel's own when it gathered one
+    // in the same pass (fused.valid: v1.2 8/16-bit unphased, phased, and every
+    // filtered decode), otherwise a scan of the column while it is in cache
+    // (v1.1 and 32-bit unphased full-sample decodes).
+    template <typename T>
+    static DosageStats column_stats(const ::lazybgen::bgen::ColumnStats& fused, const T* column,
+                                    size_t n) {
+        return fused.valid ? DosageStats{fused.min_value, fused.max_value, fused.has_nan}
+                           : scan_dosages(column, n);
+    }
+
     // Fold per-variant summaries into one. DosageStats defaults to +inf/-inf,
     // so an entry no worker wrote leaves the combined bounds unchanged instead
     // of dragging them toward zero.
@@ -843,6 +910,12 @@ class BgenReaderImpl::Impl {
         return out;
     }
 
+    // How a producer ends a streamed decode early; see parallel_inflate_decode.
+    struct DecodeStop {
+        std::atomic<size_t> next{0};
+        std::atomic<size_t> limit{std::numeric_limits<size_t>::max()};
+    };
+
     // One variant's compressed payload, located on the main thread in Phase 1.
     struct CompressedJob {
         // Owned copy of the record, used only when the reader cannot hand out a
@@ -855,6 +928,116 @@ class BgenReaderImpl::Impl {
         uint16_t n_alleles;
     };
 
+    // The pages of a block's records when every one of them is a view into a
+    // memory mapping, as runs of whole pages: each record widened to the pages
+    // it touches, and a record whose pages start inside or right after the
+    // last run's extending it. Records in file order (a full decode, a
+    // region) make one run; records scattered through the file make one run
+    // each, so only pages a record touched are ever released. A single range
+    // from the lowest record to the highest would also cover the untouched
+    // file between them, gigabytes for a few hundred scattered records, and
+    // releasing that costs far more than the decode on some kernels (macOS).
+    // Records out of file order (a variant filter in its own order, the rest
+    // of an out-of-order index) can open runs that overlap earlier ones, so
+    // whoever completes the span calls finalize() before the workers read it,
+    // which sorts and merges the runs so that every page counts and is
+    // released once. Empty when any record was copied.
+    struct MappedSpan {
+        struct Run {
+            uintptr_t lo;
+            uintptr_t hi;
+        };
+        std::vector<Run> runs;
+        uintptr_t bytes = 0;  // sum of the runs' lengths
+        bool in_order = true;  // every run starts past the previous one's end
+
+        void add(const uint8_t* b, size_t size) {
+            static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(b) & ~(page - 1);
+            const uintptr_t hi = (reinterpret_cast<uintptr_t>(b) + size + page - 1) & ~(page - 1);
+            if (!runs.empty()) {
+                Run& last = runs.back();
+                if (lo >= last.lo && lo <= last.hi) {
+                    if (hi > last.hi) {
+                        bytes += hi - last.hi;
+                        last.hi = hi;
+                    }
+                    return;
+                }
+                if (lo < last.lo) {
+                    in_order = false;
+                }
+            }
+            runs.push_back(Run{lo, hi});
+            bytes += hi - lo;
+        }
+
+        // Sort and merge overlapping or touching runs, and recount bytes. A
+        // no-op for records added in file order.
+        void finalize() {
+            if (in_order) {
+                return;
+            }
+            std::sort(runs.begin(), runs.end(),
+                      [](const Run& a, const Run& b) { return a.lo < b.lo; });
+            size_t out = 0;
+            for (size_t k = 1; k < runs.size(); ++k) {
+                if (runs[k].lo <= runs[out].hi) {
+                    runs[out].hi = std::max(runs[out].hi, runs[k].hi);
+                } else {
+                    runs[++out] = runs[k];
+                }
+            }
+            runs.resize(out + 1);
+            bytes = 0;
+            for (const Run& r : runs) {
+                bytes += r.hi - r.lo;
+            }
+            in_order = true;
+        }
+
+        // Whether releasing is worth a barrier across the workers: enough pages
+        // in all, in runs long enough that each madvise call (a TLB shootdown
+        // across the process's threads) releases more than a few pages. Records
+        // scattered one or two pages apiece are not worth it, and leave few
+        // page-table entries behind anyway.
+        bool worth_releasing() const {
+            return bytes >= kMinReleaseBytes && bytes >= runs.size() * kMinAverageRunBytes;
+        }
+
+        // Release the share-th of n equal shares of the pages, counted across
+        // the runs in order.
+        void release_share(size_t share, size_t n) const {
+#ifdef MADV_DONTNEED
+            static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+            const uintptr_t n_pages = bytes / page;
+            uintptr_t first = n_pages * share / n;  // in pages, across all runs
+            uintptr_t last = n_pages * (share + 1) / n;
+            uintptr_t before = 0;  // pages in the runs already passed
+            for (const Run& r : runs) {
+                if (first >= last) {
+                    break;
+                }
+                const uintptr_t len = (r.hi - r.lo) / page;
+                if (first < before + len) {
+                    const uintptr_t from = first - before;
+                    const uintptr_t to = std::min(last - before, len);
+                    madvise(reinterpret_cast<void*>(r.lo + from * page), (to - from) * page,
+                            MADV_DONTNEED);  // errors ignored
+                    first = before + to;
+                }
+                before += len;
+            }
+#else
+            (void)share;
+            (void)n;
+#endif
+        }
+
+        static constexpr uintptr_t kMinReleaseBytes = static_cast<uintptr_t>(4) << 20;
+        static constexpr uintptr_t kMinAverageRunBytes = static_cast<uintptr_t>(64) << 10;
+    };
+
     // Phase 1 (main thread): locate each variant's compressed payload and its
     // decoded size. All file I/O happens here, so the GIL (for the Python-backed
     // fsspec reader) and the non-thread-safe RegularFileReader stream are only
@@ -864,12 +1047,8 @@ class BgenReaderImpl::Impl {
     // worker threads instead.
     std::vector<CompressedJob> read_compressed_block(const VariantMetadata* block,
                                                      size_t n_variants,
-                                                     decompress::CompressionType comp_type) {
-        const uint32_t n_samples = header_.n_samples;
-        const auto layout = static_cast<LayoutType>(header_.layout);
-        // VariantParser::parse expects the format-layer CompressionType (distinct
-        // from the decompress:: one this method is parameterized on).
-        const auto fmt_comp = static_cast<CompressionType>(header_.compression);
+                                                     decompress::CompressionType comp_type,
+                                                     MappedSpan* span = nullptr) {
         std::vector<CompressedJob> jobs(n_variants);
 
         // One-GET path: take each whole record (variant_size bytes at
@@ -895,6 +1074,15 @@ class BgenReaderImpl::Impl {
                 fetch_indices.push_back(i);
             }
         }
+        if (span) {
+            *span = MappedSpan{};
+            if (fetch_indices.empty()) {
+                for (size_t i = 0; i < n_variants; ++i) {
+                    span->add(records[i], block[i].variant_size);
+                }
+                span->finalize();
+            }
+        }
         if (!fetch_indices.empty()) {
             std::vector<size_t> bytes_read(fetch_indices.size(), 0);
             file_reader_->read_many(fetch_offsets.data(), fetch_sizes.data(), fetch_buffers.data(),
@@ -913,29 +1101,52 @@ class BgenReaderImpl::Impl {
         }
 
         for (size_t i = 0; i < n_variants; ++i) {
-            const VariantMetadata& md = block[i];
-            CompressedJob& j = jobs[i];
-            const size_t got = md.variant_size;
-            const uint8_t* record = records[i];
-            auto pr = VariantParser::parse(record, got, layout, fmt_comp, n_samples);
-            size_t goff = pr.first.genotype_offset;
-            size_t glen = pr.first.genotype_length;
-            if (goff + glen > got) {
-                throw std::runtime_error(
-                    "Variant record smaller than BGI size_in_bytes for variant " + md.varid);
-            }
-            const uint8_t* dp;
-            size_t compressed_size;
-            size_t uncompressed_size;
-            locate_genotype_payload(record + goff, glen, comp_type, dp, compressed_size,
-                                    uncompressed_size);
-            j.compressed_ptr = dp;
-            j.compressed_size = compressed_size;
-            j.uncompressed_size = uncompressed_size;
-            j.offset = md.file_offset;
-            j.n_alleles = md.n_alleles;
+            locate_job(block[i], records[i], comp_type, jobs[i]);
         }
         return jobs;
+    }
+
+    // Point j at the compressed genotype payload of one whole record.
+    void locate_job(const VariantMetadata& md, const uint8_t* record,
+                    decompress::CompressionType comp_type, CompressedJob& j) const {
+        const uint8_t* dp;
+        size_t compressed_size;
+        size_t uncompressed_size;
+        locate_record_payload(md, record, comp_type, dp, compressed_size, uncompressed_size);
+        j.compressed_ptr = dp;
+        j.compressed_size = compressed_size;
+        j.uncompressed_size = uncompressed_size;
+        j.offset = md.file_offset;
+        j.n_alleles = md.n_alleles;
+    }
+
+    // Inflate one job's payload into decomp (resized to fit) and return the
+    // decompressed size. Pure CPU; safe on any thread.
+    static size_t inflate_job(const CompressedJob& j, decompress::CompressionType comp_type,
+                              std::vector<uint8_t>& decomp) {
+        decomp.resize(j.uncompressed_size);
+        decompress::CompressionResult r;
+        if (comp_type == decompress::CompressionType::Zlib) {
+            r = decompress::decompress_zlib(j.compressed_ptr, j.compressed_size, decomp.data(), j.uncompressed_size);
+        } else if (comp_type == decompress::CompressionType::Zstd) {
+            r = decompress::decompress_zstd(j.compressed_ptr, j.compressed_size, decomp.data(), j.uncompressed_size);
+        } else {
+            throw std::runtime_error("Unsupported compression type");
+        }
+        if (!r.success) {
+            throw std::runtime_error("Decompression failed for variant at offset " +
+                                     std::to_string(j.offset) + ": " + r.error_message);
+        }
+        // As in inflate_variant: the BGEN D field is the exact uncompressed
+        // size, so a mismatch means a malformed or truncated block. Reject
+        // rather than decode a short or partial buffer.
+        if (r.bytes_processed != j.uncompressed_size) {
+            throw std::runtime_error("Decompressed size mismatch for variant at offset " +
+                                     std::to_string(j.offset) + ": got " +
+                                     std::to_string(r.bytes_processed) + ", expected " +
+                                     std::to_string(j.uncompressed_size));
+        }
+        return r.bytes_processed;
     }
 
     // Phase 2 (worker threads): pure-CPU inflate of each job into a thread-local
@@ -943,10 +1154,33 @@ class BgenReaderImpl::Impl {
     // write variant i's dosages. No file I/O, no Python, no shared mutable state,
     // so it is safe to run with the GIL held; worker threads never call into the
     // interpreter. The first decode/inflate error is captured and rethrown here.
+    //
+    // With a producer, jobs is sized up front but filled while the workers run:
+    // the calling thread runs producer(), which fills jobs in order and
+    // publishes how many are filled through *ready (release order); a worker
+    // waits until its claimed run is published. The calling thread joins the
+    // claim loop once producer() returns. An exception from producer() stops
+    // the workers and is rethrown as is.
+    //
+    // With a span (read once every worker is done, so a producer may still be
+    // filling it while the decode runs), the workers release the page-table
+    // entries of the span's mapped bytes after the decode; see below.
+    //
+    // With a stop, the workers claim their runs from stop->next, so a producer
+    // can end the decode early: it exchanges next to jobs.size(), which ends
+    // further claims and returns the end of the runs claimed so far, stores in
+    // stop->limit an end no greater than that or than what it has published,
+    // then publishes jobs.size(). Every claimed run is then decoded up to
+    // limit and no further, and jobs past limit are never read.
     template <typename DecodeFn>
     void parallel_inflate_decode(std::vector<CompressedJob>& jobs,
                                  decompress::CompressionType comp_type, size_t num_threads,
-                                 DecodeFn decode, size_t column_bytes = 0) {
+                                 DecodeFn decode, size_t column_bytes = 0,
+                                 const std::function<void()>* producer = nullptr,
+                                 const std::atomic<size_t>* ready = nullptr,
+                                 const MappedSpan* span = nullptr,
+                                 DecodeStop* stop = nullptr,
+                                 const std::atomic<bool>* span_final = nullptr) {
         const size_t n_variants = jobs.size();
         if (n_variants == 0) {
             return;
@@ -984,56 +1218,152 @@ class BgenReaderImpl::Impl {
             chunk = std::max<size_t>(1, std::min(per_run, claims_per_worker));
         }
 
-        std::atomic<size_t> next{0};
+        // Near the end a full run would leave the other workers idle for up to
+        // one run's decode time while the last claims finish, so each claim
+        // takes at most an even share of what is left (guided self-scheduling):
+        // runs shrink toward the end until they are single variants, and
+        // the workers finish within about one variant of each other.
+        std::atomic<size_t> own_next{0};
+        std::atomic<size_t>& next = stop ? stop->next : own_next;
+        const auto claim = [&](size_t& run_start, size_t& run_end) {
+            run_start = next.load(std::memory_order_relaxed);
+            size_t run;
+            do {
+                if (run_start >= n_variants) {
+                    return false;
+                }
+                const size_t share = (n_variants - run_start + hw - 1) / hw;
+                run = std::max<size_t>(1, std::min(chunk, share));
+            } while (!next.compare_exchange_weak(run_start, run_start + run,
+                                                 std::memory_order_relaxed));
+            run_end = run_start + run;
+            return true;
+        };
         std::atomic<bool> failed{false};
         std::mutex err_mu;
         std::string err_msg;
 
-        auto worker = [&]() {
+        // When the records are all views into a read-only mapping of some size,
+        // drop the page-table entries the decode faulted in once every worker
+        // is done, each worker zapping its own slice in parallel. The mapping
+        // is private and never written, so a later access refaults the same
+        // page-cache bytes and every pointer into it stays valid; what this
+        // saves is the serial teardown of those entries when the file is
+        // unmapped at close. Doing it once per worker after the decode, rather
+        // than per claim, keeps the TLB shootdowns out of the decode itself.
+        //
+        // A worker that finishes early yields for up to 100 us (the workers
+        // normally end within about one variant of each other, and a sleep and
+        // wake costs more than such a wait) and then sleeps until the last one
+        // arrives, rather than spinning on: when a producer ends the decode
+        // early (an out-of-order index) and keeps scanning, the wait lasts the
+        // rest of the scan, and a spinning worker would take CPU from the
+        // producer on a busy or quota-limited host.
+        std::atomic<size_t> done{0};
+        std::atomic<size_t> slice_next{0};
+        std::mutex barrier_mu;
+        std::condition_variable barrier_cv;
+        const auto wake_barrier = [&]() {
+            std::lock_guard<std::mutex> lk(barrier_mu);
+            barrier_cv.notify_all();
+        };
+        const auto barrier_open = [&]() {
+            return done.load(std::memory_order_acquire) >= hw ||
+                   failed.load(std::memory_order_relaxed);
+        };
+        // A worker need not wait at all once the span is final (the producer
+        // has added its last record, or there is no producer) and too small to
+        // release: then nothing will be released, and in the common case the
+        // workers leave while the calling thread still builds the metadata.
+        const auto nothing_to_release = [&]() {
+            if (span_final && !span_final->load(std::memory_order_acquire)) {
+                return false;
+            }
+            return !span->worth_releasing();
+        };
+        const auto may_leave = [&]() { return barrier_open() || nothing_to_release(); };
+
+        auto release_slice = [&]() {
+#ifdef MADV_DONTNEED
+            const auto spin_end =
+                std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+            while (!may_leave() && std::chrono::steady_clock::now() < spin_end) {
+                for (int k = 0; k < 16 && !may_leave(); ++k) {
+                    std::this_thread::yield();
+                }
+            }
+            if (!may_leave()) {
+                // The producer marks the span final without a notify, so a
+                // sleeper also wakes periodically to look.
+                std::unique_lock<std::mutex> lk(barrier_mu);
+                while (!barrier_cv.wait_for(lk, std::chrono::microseconds(200), may_leave)) {
+                }
+            }
+            if (failed.load(std::memory_order_relaxed) || !barrier_open() ||
+                !span->worth_releasing()) {
+                return;
+            }
+            span->release_share(slice_next.fetch_add(1, std::memory_order_relaxed), hw);
+#endif
+        };
+
+        auto decode_claims = [&]() {
             std::vector<uint8_t> decomp;
-            size_t run_start;
-            while ((run_start = next.fetch_add(chunk)) < n_variants) {
-              const size_t run_end = std::min(n_variants, run_start + chunk);
+            size_t run_start, run_end;
+            while (claim(run_start, run_end)) {
+              if (ready) {
+                  // Yield while the run is about to be published, then sleep in
+                  // short steps: when the index scan is slower than the decode
+                  // (few samples, or a stalled read) a spinning worker would
+                  // take CPU from the producer on a busy or quota-limited host,
+                  // the cost the page-release barrier below also avoids.
+                  const auto spin_end =
+                      std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+                  while (ready->load(std::memory_order_acquire) < run_end) {
+                      if (failed.load(std::memory_order_relaxed)) {
+                          return;
+                      }
+                      if (std::chrono::steady_clock::now() < spin_end) {
+                          std::this_thread::yield();
+                      } else {
+                          std::this_thread::sleep_for(std::chrono::microseconds(50));
+                      }
+                  }
+                  if (stop) {
+                      run_end = std::min(run_end, stop->limit.load(std::memory_order_relaxed));
+                  }
+              }
               for (size_t i = run_start; i < run_end; ++i) {
                 if (failed.load(std::memory_order_relaxed)) {
                     return;
                 }
                 const CompressedJob& j = jobs[i];
                 try {
-                    decomp.resize(j.uncompressed_size);
-                    decompress::CompressionResult r;
-                    if (comp_type == decompress::CompressionType::Zlib) {
-                        r = decompress::decompress_zlib(j.compressed_ptr, j.compressed_size, decomp.data(), j.uncompressed_size);
-                    } else if (comp_type == decompress::CompressionType::Zstd) {
-                        r = decompress::decompress_zstd(j.compressed_ptr, j.compressed_size, decomp.data(), j.uncompressed_size);
-                    } else {
-                        throw std::runtime_error("Unsupported compression type");
-                    }
-                    if (!r.success) {
-                        throw std::runtime_error("Decompression failed for variant at offset " +
-                                                 std::to_string(j.offset) + ": " + r.error_message);
-                    }
-                    // Match the serial decompressor's validate_size behavior: the
-                    // BGEN D field is the exact uncompressed size, so a mismatch
-                    // means a malformed/truncated block. Reject rather than decode
-                    // a short or partial buffer.
-                    if (r.bytes_processed != j.uncompressed_size) {
-                        throw std::runtime_error(
-                            "Decompressed size mismatch for variant at offset " +
-                            std::to_string(j.offset) + ": got " +
-                            std::to_string(r.bytes_processed) + ", expected " +
-                            std::to_string(j.uncompressed_size));
-                    }
-                    decode(i, decomp.data(), r.bytes_processed, j);
+                    // Inflate first: it resizes decomp, which moves its data.
+                    const size_t size = inflate_job(j, comp_type, decomp);
+                    decode(i, decomp.data(), size, j);
                 } catch (const std::exception& e) {
                     bool expected = false;
                     if (failed.compare_exchange_strong(expected, true)) {
                         std::lock_guard<std::mutex> lk(err_mu);
                         err_msg = e.what();
                     }
+                    wake_barrier();
                     return;
                 }
               }
+            }
+        };
+
+        auto worker = [&]() {
+            decode_claims();
+            // acq_rel: a producer's writes to *span, made before the calling
+            // thread got here, are visible to every worker past the barrier.
+            if (done.fetch_add(1, std::memory_order_acq_rel) + 1 == hw) {
+                wake_barrier();
+            }
+            if (span) {
+                release_slice();
             }
         };
 
@@ -1049,6 +1379,7 @@ class BgenReaderImpl::Impl {
             }
         } catch (...) {
             failed.store(true);
+            wake_barrier();
             for (auto& th : pool) {
                 if (th.joinable()) {
                     th.join();
@@ -1056,14 +1387,445 @@ class BgenReaderImpl::Impl {
             }
             throw;
         }
-        worker();  // main thread participates
+        std::exception_ptr producer_error;
+        if (producer) {
+            try {
+                (*producer)();
+            } catch (...) {
+                producer_error = std::current_exception();
+                failed.store(true);
+                wake_barrier();
+            }
+        }
+        if (!producer_error) {
+            worker();  // main thread participates
+        }
         for (auto& th : pool) {
             th.join();
         }
 
+        if (producer_error) {
+            std::rethrow_exception(producer_error);
+        }
         if (failed.load()) {
             throw std::runtime_error(err_msg);
         }
+    }
+
+    // Remote counterpart of read_compressed_block + parallel_inflate_decode.
+    // The records are grouped into requests (neighbours closer than 64 KiB
+    // merge, up to the stream's request size) and a window of requests is kept
+    // in flight across the whole block, each new one issued as soon as one
+    // finishes, rather than in batches that each wait for their slowest
+    // request. Each request's bytes are decoded where they landed, as soon as
+    // they land, by workers that take whichever request is ready: every record
+    // decodes into its own output column, so the order in which requests
+    // finish cannot change the result. A request's bytes are freed once its
+    // records are decoded.
+    //
+    // The calling thread runs the window and does no decoding; num_threads
+    // workers decode. Two bounds hold the window: the bytes in flight, and the
+    // bytes held (in flight, or fetched and not yet decoded). The bytes in
+    // flight start at the stream's initial window. Measured throughput only
+    // raises it, to what the link delivers in kTargetSeconds, and only a slow
+    // request lowers it (halved when one takes longer than kSlowSeconds), so
+    // on a slow link the requests in flight finish well inside the transport's
+    // request timeout (30 s for obstore), while a link limited per connection
+    // rather than in total is not cut back to a request or two. A request
+    // larger than either bound is issued only when nothing else is in flight
+    // or held.
+    template <typename DecodeFn>
+    void stream_inflate_decode(const VariantMetadata* block, size_t n_variants,
+                               decompress::CompressionType comp_type, size_t num_threads,
+                               DecodeFn decode, size_t column_bytes, RangeStream& stream) {
+        const RangeStream::Limits limits = stream.limits();
+        const size_t max_request = std::max<size_t>(1, limits.max_request_bytes);
+        const size_t max_requests = std::max<size_t>(1, limits.max_requests);
+        const size_t max_window = std::max<size_t>(max_request, limits.max_window);
+        const size_t max_held = std::max<size_t>(max_window, limits.max_held);
+        size_t window = std::min(max_window, std::max<size_t>(max_request, limits.initial_window));
+        constexpr uint64_t kMaxMergeGap = 64u * 1024u;
+        // Throughput: the bytes of the requests that finished in the last
+        // kRateSpanSeconds (or the last request's duration, if longer),
+        // divided by the time since the earliest of them started, so the
+        // interval covers every counted byte's transfer.
+        constexpr double kTargetSeconds = 6.0;
+        constexpr double kSlowSeconds = 10.0;
+        constexpr double kRateSpanSeconds = 2.0;
+        using Clock = std::chrono::steady_clock;
+        const Clock::time_point began = Clock::now();
+        struct Done {
+            double started;   // seconds since began
+            double finished;
+            size_t bytes;
+            size_t seq;
+        };
+        std::deque<Done> recent;      // in completion order
+        std::deque<Done> earliest_q;  // increasing starts: front is the earliest in recent
+        size_t recent_bytes = 0;
+        size_t done_seq = 0;
+        const auto seconds_now = [&]() {
+            return std::chrono::duration<double>(Clock::now() - began).count();
+        };
+        double last_cut = -kSlowSeconds;
+        // Halve the window, at most once per kSlowSeconds: the requests of one
+        // slow round all report slow, and one cut is the response to it.
+        const auto cut_window = [&](double now, size_t in_flight_bytes) {
+            if (now - last_cut >= kSlowSeconds) {
+                window = std::max(max_request, std::min(window, in_flight_bytes) / 2);
+                last_cut = now;
+            }
+        };
+
+        // Records in file order, grouped into requests.
+        std::vector<size_t> order(n_variants);
+        for (size_t i = 0; i < n_variants; ++i) {
+            order[i] = i;
+        }
+        std::sort(order.begin(), order.end(), [block](size_t a, size_t b) {
+            return block[a].file_offset < block[b].file_offset;
+        });
+        struct Group {
+            uint64_t offset;
+            size_t size;
+            size_t first;  // range of order[] this request serves
+            size_t last;
+        };
+        std::vector<Group> groups;
+        for (size_t k = 0; k < n_variants; ++k) {
+            const VariantMetadata& md = block[order[k]];
+            const uint64_t begin = md.file_offset;
+            const uint64_t end = begin + md.variant_size;
+            if (!groups.empty()) {
+                Group& g = groups.back();
+                const uint64_t group_end = g.offset + g.size;
+                const uint64_t gap = begin > group_end ? begin - group_end : 0;
+                const uint64_t merged = std::max(end, group_end) - g.offset;
+                if (gap <= kMaxMergeGap && merged <= max_request) {
+                    g.size = static_cast<size_t>(merged);
+                    g.last = k + 1;
+                    continue;
+                }
+            }
+            groups.push_back(Group{begin, md.variant_size, k, k + 1});
+        }
+        const size_t n_groups = groups.size();
+
+        size_t hw = num_threads ? num_threads : default_num_threads();
+        if (hw == 0) {
+            hw = 1;
+        }
+        hw = std::min(hw, n_variants);
+        // Records per unit of decode work: a few megabytes of output, as in
+        // parallel_inflate_decode, so neighbouring columns go to one worker,
+        // but never more than an even share of one request per worker (below),
+        // since every record costs a full inflate however narrow its output (a
+        // sample filter, a small file).
+        size_t per_run = 1;
+        if (column_bytes > 0) {
+            const size_t run_target_bytes = static_cast<size_t>(4) << 20;
+            per_run = std::max<size_t>(1, (run_target_bytes + column_bytes - 1) / column_bytes);
+        }
+
+        // Requests are issued in group order, so the oldest one in flight is
+        // the first issued group that has not landed.
+        std::vector<double> issued_at(n_groups, 0.0);
+        std::vector<char> landed(n_groups, 0);
+        size_t oldest = 0;
+        double last_landed = 0.0;   // when a request last landed (or the start)
+        double last_seconds = 0.0;  // how long that request took
+        std::vector<CompressedJob> jobs(n_variants);
+        std::vector<void*> handles(n_groups, nullptr);
+        std::unique_ptr<std::atomic<size_t>[]> runs_left(new std::atomic<size_t>[n_groups]);
+        struct Run {
+            size_t group;
+            size_t first;
+            size_t last;
+        };
+        std::mutex mu;
+        std::condition_variable work_cv;  // workers: a run is ready, or the end
+        std::condition_variable done_cv;  // calling thread: a request is decoded
+        std::deque<Run> ready;
+        // Groups whose records are all decoded. Reserved for every group, so a
+        // worker's push never allocates (and so never throws).
+        std::vector<size_t> decoded;
+        decoded.reserve(n_groups);
+        bool fetched_all = false;
+        std::atomic<bool> failed{false};
+        std::string err_msg;
+        // Variants decoded so far, for the progress hook.
+        std::atomic<size_t> n_decoded{0};
+        size_t reported = 0;
+        const auto report = [&](size_t done) {
+            if (progress_hook_ && done != reported) {
+                reported = done;
+                if (progress_hook_(progress_context_, done) != 0) {
+                    throw std::runtime_error("progress callback raised");
+                }
+            }
+        };
+
+        const auto fail = [&](const std::string& msg) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!failed.load(std::memory_order_relaxed)) {
+                err_msg = msg;
+                failed.store(true);
+            }
+            work_cv.notify_all();
+            done_cv.notify_all();
+        };
+
+        // Decode runs until there are none left (or never will be).
+        auto decode_runs = [&]() {
+            std::vector<uint8_t> decomp;
+            for (;;) {
+                Run run;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    work_cv.wait(lk, [&] {
+                        return !ready.empty() || fetched_all || failed.load();
+                    });
+                    if (failed.load() || ready.empty()) {
+                        return;
+                    }
+                    run = ready.front();
+                    ready.pop_front();
+                }
+                try {
+                    for (size_t k = run.first; k < run.last; ++k) {
+                        if (failed.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        const size_t i = order[k];
+                        // Inflate first: it resizes decomp, which moves its data.
+                        const size_t size = inflate_job(jobs[i], comp_type, decomp);
+                        decode(i, decomp.data(), size, jobs[i]);
+                    }
+                } catch (const std::exception& e) {
+                    fail(e.what());
+                    return;
+                }
+                n_decoded.fetch_add(run.last - run.first, std::memory_order_relaxed);
+                if (runs_left[run.group].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    decoded.push_back(run.group);
+                    done_cv.notify_one();
+                }
+            }
+        };
+
+        std::vector<std::thread> pool;
+        const size_t n_workers = hw;
+        try {
+            pool.reserve(n_workers);
+            for (size_t t = 0; t < n_workers; ++t) {
+                pool.emplace_back(decode_runs);
+            }
+        } catch (...) {
+            fail("could not start decode threads");
+            for (auto& th : pool) {
+                th.join();
+            }
+            throw;
+        }
+
+        // Frees what every worker is done with. Calling thread only.
+        size_t held = 0;
+        const auto release_decoded = [&]() {
+            std::vector<size_t> done;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                done.assign(decoded.begin(), decoded.end());
+                decoded.clear();  // keeps its capacity
+            }
+            for (size_t g : done) {
+                stream.release(handles[g]);
+                handles[g] = nullptr;
+                held -= groups[g].size;
+            }
+        };
+
+        std::exception_ptr producer_error;
+        try {
+            size_t next = 0;
+            size_t in_flight = 0;
+            size_t in_flight_bytes = 0;
+            std::vector<RangeCompletion> completions;
+            while (!failed.load()) {
+                release_decoded();
+                report(n_decoded.load(std::memory_order_relaxed));
+                // A request in flight for over kSlowSeconds on a link that is
+                // itself slow (nothing landed for kTargetSeconds, or the last
+                // request took over kTargetSeconds / 2) means the window is
+                // too large: issue nothing more until it lands, so what is in
+                // flight drains inside the transport's timeout, and cut the
+                // window. One straggler on a fast link (a stuck connection, a
+                // retry) does not pause the rest. Checked before every
+                // refill, not only when a request finishes.
+                while (oldest < next && landed[oldest]) {
+                    ++oldest;
+                }
+                const double now = seconds_now();
+                const bool link_slow =
+                    now - last_landed > kTargetSeconds || last_seconds > kTargetSeconds / 2;
+                const bool stalled =
+                    oldest < next && now - issued_at[oldest] > kSlowSeconds && link_slow;
+                if (stalled) {
+                    cut_window(now, in_flight_bytes);
+                }
+                // Issue what the bounds allow, in file order.
+                bool held_back = false;
+                while (!stalled && next < n_groups && in_flight < max_requests) {
+                    const size_t size = groups[next].size;
+                    if (in_flight_bytes > 0 && in_flight_bytes + size > window) {
+                        break;
+                    }
+                    if (held > 0 && held + size > max_held) {
+                        held_back = true;
+                        break;
+                    }
+                    stream.submit(next, groups[next].offset, size);
+                    issued_at[next] = now;
+                    ++in_flight;
+                    in_flight_bytes += size;
+                    held += size;
+                    ++next;
+                }
+                if (in_flight == 0) {
+                    if (next == n_groups) {
+                        break;  // everything fetched
+                    }
+                    // Held back with nothing in flight: wait for the decode.
+                    stream.unlocked([&] {
+                        std::unique_lock<std::mutex> lk(mu);
+                        done_cv.wait(lk, [&] { return !decoded.empty() || failed.load(); });
+                    });
+                    continue;
+                }
+                // When requests are held back for memory, wake soon to use
+                // what the decode frees; otherwise wake for a finished request.
+                completions.clear();
+                stream.wait(completions, held_back ? 0.005 : 1.0);
+                // Owned before anything below can throw, so they are freed.
+                for (const RangeCompletion& c : completions) {
+                    handles[c.id] = c.handle;
+                }
+                for (const RangeCompletion& c : completions) {
+                    const Group& g = groups[c.id];
+                    --in_flight;
+                    in_flight_bytes -= g.size;
+                    landed[c.id] = 1;
+                    const double now = seconds_now();
+                    last_landed = now;
+                    last_seconds = c.seconds;
+                    const Done d{now - c.seconds, now, g.size, done_seq++};
+                    recent.push_back(d);
+                    recent_bytes += g.size;
+                    while (!earliest_q.empty() && earliest_q.back().started >= d.started) {
+                        earliest_q.pop_back();
+                    }
+                    earliest_q.push_back(d);
+                    const double keep = std::max(kRateSpanSeconds, c.seconds);
+                    while (recent.size() > 1 && now - recent.front().finished > keep) {
+                        if (earliest_q.front().seq == recent.front().seq) {
+                            earliest_q.pop_front();
+                        }
+                        recent_bytes -= recent.front().bytes;
+                        recent.pop_front();
+                    }
+                    const double earliest = earliest_q.front().started;
+                    const double rate = static_cast<double>(recent_bytes) / std::max(now - earliest, 1e-3);
+                    if (c.seconds > kSlowSeconds) {
+                        cut_window(now, in_flight_bytes + g.size);
+                    } else {
+                        const double target = std::min<double>(static_cast<double>(max_window),
+                                                               rate * kTargetSeconds);
+                        window = std::max(window, static_cast<size_t>(target));
+                        if (c.seconds < kTargetSeconds) {
+                            // Probe: one more request per window's worth of
+                            // completions, for a path limited per connection,
+                            // where more requests do not slow each one.
+                            window = std::min(max_window, window + std::max<size_t>(
+                                1, static_cast<size_t>(static_cast<double>(g.size) * g.size / window)));
+                        }
+                    }
+                    for (size_t k = g.first; k < g.last; ++k) {
+                        const size_t i = order[k];
+                        const VariantMetadata& md = block[i];
+                        const size_t start = static_cast<size_t>(md.file_offset - g.offset);
+                        if (start > c.size || c.size - start < md.variant_size) {
+                            // BGI-sourced metadata carries no varid, so
+                            // identify the record by where it starts as well.
+                            throw std::runtime_error(
+                                "Failed to read complete variant record for variant " + md.varid +
+                                " at offset " + std::to_string(md.file_offset));
+                        }
+                        locate_job(md, c.data + start, comp_type, jobs[i]);
+                    }
+                    const size_t n_records = g.last - g.first;
+                    const size_t run = std::max<size_t>(
+                        1, std::min(per_run, (n_records + hw - 1) / hw));
+                    const size_t n_runs = (n_records + run - 1) / run;
+                    runs_left[c.id].store(n_runs, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        for (size_t k = g.first; k < g.last; k += run) {
+                            ready.push_back(Run{c.id, k, std::min(k + run, g.last)});
+                        }
+                    }
+                    work_cv.notify_all();
+                }
+            }
+        } catch (...) {
+            producer_error = std::current_exception();
+        }
+        if (producer_error) {
+            fail("");
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                fetched_all = true;
+            }
+            work_cv.notify_all();
+        }
+        // With a progress hook, keep reporting while the decode drains what
+        // was fetched (with one worker that can be most of the load).
+        while (progress_hook_ && !producer_error && !failed.load() &&
+               n_decoded.load(std::memory_order_relaxed) < n_variants) {
+            stream.unlocked([&] {
+                std::unique_lock<std::mutex> lk(mu);
+                done_cv.wait_for(lk, std::chrono::milliseconds(100), [&] {
+                    return failed.load() ||
+                           n_decoded.load(std::memory_order_relaxed) >= n_variants;
+                });
+            });
+            try {
+                report(n_decoded.load(std::memory_order_relaxed));
+            } catch (...) {
+                producer_error = std::current_exception();
+                fail("");
+            }
+        }
+        // Wait for the decode without the interpreter lock, so other Python
+        // threads (another reader, the fetch pool) run meanwhile.
+        stream.unlocked([&] {
+            for (auto& th : pool) {
+                th.join();
+            }
+        });
+        // Every worker is done with every request's bytes now.
+        for (size_t g = 0; g < n_groups; ++g) {
+            if (handles[g]) {
+                stream.release(handles[g]);
+            }
+        }
+        if (producer_error) {
+            std::rethrow_exception(producer_error);
+        }
+        if (failed.load()) {
+            throw std::runtime_error(err_msg);
+        }
+        report(n_variants);
     }
 
     // Batched parallel read + decode of an unfiltered (all-samples) block of
@@ -1098,13 +1860,24 @@ class BgenReaderImpl::Impl {
                 "Uncompressed BGEN files are not supported. "
                 "Please use compressed BGEN files (zlib or zstd).");
         }
-        auto jobs = read_compressed_block(block, n_variants, comp_type);
+        if (n_variants > 1 && file_reader_->has_range_stream()) {
+            std::unique_ptr<RangeStream> stream = file_reader_->open_range_stream();
+            stream_inflate_decode(
+                block, n_variants, comp_type, num_threads,
+                [&](size_t i, const uint8_t* buf, size_t size, const CompressedJob& j) {
+                    decode_step(i, buf, size, j, layout, n_samples);
+                },
+                column_bytes, *stream);
+            return;
+        }
+        MappedSpan span;
+        auto jobs = read_compressed_block(block, n_variants, comp_type, &span);
         parallel_inflate_decode(
             jobs, comp_type, num_threads,
             [&](size_t i, const uint8_t* buf, size_t size, const CompressedJob& j) {
                 decode_step(i, buf, size, j, layout, n_samples);
             },
-            column_bytes);
+            column_bytes, nullptr, nullptr, span.worth_releasing() ? &span : nullptr);
     }
 
     template <typename T>
@@ -1124,14 +1897,371 @@ class BgenReaderImpl::Impl {
                 ::lazybgen::bgen::GenotypeParser::compute_dosages_direct(
                     buf, size, layout, ::lazybgen::bgen::CompressionType::None, n_samples,
                     j.n_alleles, column, &fused);
-                // The 8/16-bit kernels return the range with the decode; only
-                // the other layouts need a second pass over the column.
-                per_variant[i] = fused.valid
-                                     ? DosageStats{fused.min_value, fused.max_value, fused.has_nan}
-                                     : scan_dosages(column, n_samples);
+                per_variant[i] = column_stats(fused, column, n_samples);
             },
             out_stride * sizeof(T));
         last_block_stats_ = combine_dosage_stats(per_variant);
+    }
+
+    bool streams_ranges() const {
+        return is_open_ && file_reader_ && file_reader_->has_range_stream();
+    }
+
+    void* take_pending_interrupt() {
+        return file_reader_ ? file_reader_->take_pending_interrupt() : nullptr;
+    }
+
+    // Whether every record can be read in place (a memory-mapped local file).
+    bool supports_streaming_decode() const {
+        return is_open_ && file_reader_ && file_reader_->view_at(0, 1) != nullptr;
+    }
+
+    // Whole-index counterpart of read_decode_block_parallel for a reader that
+    // supports views: the calling thread steps the index rows in file order and
+    // locates each record in place while the workers already decode the rows
+    // published so far, so the index scan overlaps the decode instead of
+    // preceding it. n_variants is the index's row count and sizes out; a scan
+    // that returns a different count throws. Returns the rows' metadata, as
+    // build_metadata_from_index would build it from get_all_variants().
+    template <typename T>
+    std::vector<VariantMetadata> read_decode_all_streaming(index::BgiReader& bgi, size_t n_variants,
+                                                           T* out, size_t out_stride,
+                                                           size_t num_threads,
+                                                           MetadataReadyFn on_metadata,
+                                                           void* context) {
+        if (!is_open_) {
+            throw std::runtime_error("BGEN file is not open");
+        }
+        std::vector<VariantMetadata> metadata;
+        if (n_variants == 0) {
+            return metadata;
+        }
+        const uint32_t n_samples = header_.n_samples;
+        const auto comp_type = static_cast<decompress::CompressionType>(header_.compression);
+        const auto layout = (header_.layout == 1) ? ::lazybgen::bgen::LayoutType::V11
+                                                  : ::lazybgen::bgen::LayoutType::V12;
+        if (comp_type == decompress::CompressionType::None) {
+            throw std::runtime_error(
+                "Uncompressed BGEN files are not supported. "
+                "Please use compressed BGEN files (zlib or zstd).");
+        }
+        metadata.reserve(n_variants);
+        std::vector<CompressedJob> jobs(n_variants);
+        std::vector<DosageStats> per_variant(n_variants);
+        const auto decode = [&](size_t i, const uint8_t* buf, size_t size, const CompressedJob& j) {
+            T* column = out + i * out_stride;
+            ::lazybgen::bgen::ColumnStats fused;
+            ::lazybgen::bgen::GenotypeParser::compute_dosages_direct(
+                buf, size, layout, ::lazybgen::bgen::CompressionType::None, n_samples, j.n_alleles,
+                column, &fused);
+            per_variant[i] = column_stats(fused, column, n_samples);
+        };
+        MappedSpan span;
+        MappedSpan rest_span;
+        // Where located records are added: span while the rows stream to the
+        // first pass, rest_span once an out-of-order row has ended it.
+        MappedSpan* add_to = &span;
+        std::atomic<bool> span_final{false};
+        const auto add_row = [&](const index::VariantInfo& info, size_t i) {
+            metadata.push_back(metadata_from_info(info));
+            const VariantMetadata& md = metadata.back();
+            const uint8_t* record = file_reader_->view_at(md.file_offset, md.variant_size);
+            if (!record) {
+                throw std::runtime_error("Failed to read complete variant record for variant " +
+                                         md.varid + " at offset " +
+                                         std::to_string(md.file_offset));
+            }
+            add_to->add(record, md.variant_size);
+            locate_job(md, record, comp_type, jobs[i]);
+        };
+
+        // The index's storage order (its primary key) is normally the file
+        // order, and rows stream to the workers while that holds. The first row
+        // whose offset is below the previous one ends the streamed decode at
+        // the rows already both published and claimed, which are decoded in
+        // place; the rest of the scan only locates its records. Once every row
+        // is in hand, the decoded columns move to their place in file order and
+        // the other rows are decoded straight into theirs, so each variant is
+        // decoded once and the index is read once.
+        std::atomic<size_t> ready{0};
+        DecodeStop stop;
+        bool in_file_order = true;
+        size_t decoded_end = n_variants;  // rows [0, decoded_end) decode in the streamed pass
+        const std::function<void()> producer = [&]() {
+            size_t i = 0;
+            uint64_t previous_offset = 0;
+            bgi.for_each_variant_in_storage_order([&](index::VariantInfo& info) {
+                if (i >= n_variants) {
+                    throw std::runtime_error("BGI index returned more rows than it counted");
+                }
+                if (in_file_order) {
+                    if (info.file_offset < previous_offset) {
+                        in_file_order = false;
+                        const size_t claimed = stop.next.exchange(n_variants, std::memory_order_relaxed);
+                        decoded_end = std::min(claimed, i);
+                        stop.limit.store(decoded_end, std::memory_order_relaxed);
+                        ready.store(n_variants, std::memory_order_release);
+                        // The records past decoded_end are decoded by the second
+                        // pass, which releases their pages after it (dropping
+                        // them now would only make it fault them in again), so
+                        // the first pass releases nothing and its workers need
+                        // not wait for the rest of the scan.
+                        rest_span = span;
+                        add_to = &rest_span;
+                        span = MappedSpan{};
+                        span_final.store(true, std::memory_order_release);
+                    } else {
+                        previous_offset = info.file_offset;
+                    }
+                }
+                add_row(info, i);
+                ++i;
+                if (in_file_order) {
+                    ready.store(i, std::memory_order_release);
+                }
+                return true;
+            });
+            if (i != n_variants) {
+                throw std::runtime_error("BGI index returned fewer rows than it counted");
+            }
+            if (!in_file_order) {
+                // rest_span is read by the second pass, after this returns.
+                rest_span.finalize();
+                return;
+            }
+            span.finalize();
+            span_final.store(true, std::memory_order_release);
+            // Every row is published and metadata is final: the workers read
+            // only jobs, so the callback can read metadata while they decode.
+            if (on_metadata) {
+                on_metadata(context, metadata);
+            }
+        };
+        parallel_inflate_decode(jobs, comp_type, num_threads, decode, out_stride * sizeof(T),
+                                &producer, &ready, &span, &stop, &span_final);
+        if (!in_file_order) {
+            // Row s (storage order) goes to column rank[s]: rows ordered by file
+            // offset, equal offsets kept in storage order.
+            std::vector<size_t> order(n_variants);
+            for (size_t s = 0; s < n_variants; ++s) {
+                order[s] = s;
+            }
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return metadata[a].file_offset < metadata[b].file_offset;
+            });
+            std::vector<size_t> rank(n_variants);
+            for (size_t p = 0; p < n_variants; ++p) {
+                rank[order[p]] = p;
+            }
+            std::vector<VariantMetadata> in_order;
+            in_order.reserve(n_variants);
+            for (size_t p = 0; p < n_variants; ++p) {
+                in_order.push_back(std::move(metadata[order[p]]));
+            }
+            metadata.swap(in_order);
+
+            // The other rows, in file order, except that those whose column
+            // still holds a decoded row waiting to move come last: they are
+            // published only once the moves are done, while the workers
+            // already decode the rest.
+            std::vector<CompressedJob> rest;
+            std::vector<size_t> rest_column;
+            rest.reserve(n_variants - decoded_end);
+            rest_column.reserve(n_variants - decoded_end);
+            const auto take = [&](size_t first, size_t last) {
+                for (size_t p = first; p < last; ++p) {
+                    if (order[p] >= decoded_end) {
+                        rest.push_back(std::move(jobs[order[p]]));
+                        rest_column.push_back(p);
+                    }
+                }
+            };
+            take(decoded_end, n_variants);
+            const size_t n_free = rest.size();
+            take(0, decoded_end);
+            const auto decode_rest = [&](size_t i, const uint8_t* buf, size_t size,
+                                         const CompressedJob& j) {
+                decode(rest_column[i], buf, size, j);
+            };
+            std::atomic<size_t> rest_ready{n_free};
+            const std::function<void()> finish_moves = [&]() {
+                move_decoded_columns(out, out_stride, n_samples, rank, decoded_end, per_variant);
+                rest_ready.store(rest.size(), std::memory_order_release);
+                if (on_metadata) {
+                    on_metadata(context, metadata);
+                }
+            };
+            if (rest.empty()) {
+                finish_moves();
+            } else {
+                parallel_inflate_decode(rest, comp_type, num_threads, decode_rest,
+                                        out_stride * sizeof(T), &finish_moves, &rest_ready,
+                                        &rest_span);
+            }
+        }
+        last_block_stats_ = combine_dosage_stats(per_variant);
+        return metadata;
+    }
+
+    // Move the dosage columns of rows [0, n_moved), each decoded into the column
+    // of its own index, to column rank[s], along with each row's summary. Those
+    // rows came out of the index in file order, so rank is increasing on them
+    // and rank[s] >= s: moving the last row first never overwrites a column
+    // still to be moved, and no other row targets rank[s].
+    template <typename T>
+    static void move_decoded_columns(T* out, size_t out_stride, size_t n_samples,
+                                     const std::vector<size_t>& rank, size_t n_moved,
+                                     std::vector<DosageStats>& per_variant) {
+        for (size_t s = n_moved; s-- > 0;) {
+            const size_t to = rank[s];
+            if (to == s) {
+                continue;
+            }
+            if (to < s || (s + 1 < n_moved && to >= rank[s + 1])) {
+                throw std::logic_error("decoded rows are not in file order");
+            }
+            std::memcpy(out + to * out_stride, out + s * out_stride, n_samples * sizeof(T));
+            per_variant[to] = per_variant[s];
+        }
+    }
+
+    using RowVisitor = std::function<bool(index::VariantInfo&)>;
+    using RowSource = std::function<bool(const RowVisitor&)>;
+
+    // Selection counterpart of read_decode_all_streaming: the calling thread
+    // takes the rows from rows() one at a time, in the order given, builds each
+    // row's metadata and locates its record in place while the workers already
+    // decode the rows published so far. Row i is written to column i.
+    // n_variants is the row count and sizes out; a source that yields a
+    // different count throws. Returns the rows' metadata, as
+    // build_metadata_from_index would build it from the same rows.
+    template <typename T>
+    std::vector<VariantMetadata> read_decode_rows_streaming(const RowSource& rows, size_t n_variants,
+                                                            T* out, size_t out_stride,
+                                                            size_t num_threads,
+                                                            MetadataReadyFn on_metadata,
+                                                            void* context) {
+        if (!is_open_) {
+            throw std::runtime_error("BGEN file is not open");
+        }
+        std::vector<VariantMetadata> metadata;
+        if (n_variants == 0) {
+            return metadata;
+        }
+        const uint32_t n_samples = header_.n_samples;
+        const auto comp_type = static_cast<decompress::CompressionType>(header_.compression);
+        const auto layout = (header_.layout == 1) ? ::lazybgen::bgen::LayoutType::V11
+                                                  : ::lazybgen::bgen::LayoutType::V12;
+        if (comp_type == decompress::CompressionType::None) {
+            throw std::runtime_error(
+                "Uncompressed BGEN files are not supported. "
+                "Please use compressed BGEN files (zlib or zstd).");
+        }
+        metadata.reserve(n_variants);
+        std::vector<CompressedJob> jobs(n_variants);
+        std::vector<DosageStats> per_variant(n_variants);
+        const auto decode = [&](size_t i, const uint8_t* buf, size_t size, const CompressedJob& j) {
+            T* column = out + i * out_stride;
+            ::lazybgen::bgen::ColumnStats fused;
+            ::lazybgen::bgen::GenotypeParser::compute_dosages_direct(
+                buf, size, layout, ::lazybgen::bgen::CompressionType::None, n_samples, j.n_alleles,
+                column, &fused);
+            per_variant[i] = column_stats(fused, column, n_samples);
+        };
+        MappedSpan span;
+        std::atomic<bool> span_final{false};
+        std::atomic<size_t> ready{0};
+        const std::function<void()> producer = [&]() {
+            size_t i = 0;
+            rows([&](index::VariantInfo& info) {
+                if (i >= n_variants) {
+                    throw std::runtime_error("BGI index returned more rows than it counted");
+                }
+                // The fields metadata_from_info sets, filled in place. Spelled
+                // out rather than called so this path leaves that helper's
+                // callers as they are.
+                if (info.variant_size == 0) {
+                    throw std::runtime_error("BGI entry has zero size_in_bytes at file offset " +
+                                             std::to_string(info.file_offset));
+                }
+                metadata.emplace_back();
+                VariantMetadata& md = metadata.back();
+                md.file_offset = info.file_offset;
+                md.variant_size = info.variant_size;
+                md.varid = info.varid;
+                md.rsid = info.rsid;
+                md.chromosome = info.chromosome;
+                md.position = info.position;
+                md.n_alleles = info.n_alleles;
+                md.alleles.reserve(2);
+                md.alleles.push_back(info.allele1);
+                md.alleles.push_back(info.allele2);
+                md.genotype_offset = 0;
+                md.genotype_length = 0;
+                const uint8_t* record = file_reader_->view_at(md.file_offset, md.variant_size);
+                if (!record) {
+                    throw std::runtime_error("Failed to read complete variant record for variant " +
+                                             md.varid + " at offset " +
+                                             std::to_string(md.file_offset));
+                }
+                span.add(record, md.variant_size);
+                locate_job(md, record, comp_type, jobs[i]);
+                ready.store(++i, std::memory_order_release);
+                return true;
+            });
+            if (i != n_variants) {
+                throw std::runtime_error("BGI index returned fewer rows than it counted");
+            }
+            span.finalize();
+            span_final.store(true, std::memory_order_release);
+            // As in read_decode_all_streaming: metadata is final here.
+            if (on_metadata) {
+                on_metadata(context, metadata);
+            }
+        };
+        parallel_inflate_decode(jobs, comp_type, num_threads, decode, out_stride * sizeof(T),
+                                &producer, &ready, &span, nullptr, &span_final);
+        last_block_stats_ = combine_dosage_stats(per_variant);
+        return metadata;
+    }
+
+    // query_region's rows, decoded in query_region's order while the query is
+    // still stepping them; n_variants is count_region over the same arguments.
+    template <typename T>
+    std::vector<VariantMetadata> read_decode_region_streaming(index::BgiReader& bgi,
+                                                              const std::string& chromosome,
+                                                              uint32_t start_pos, uint32_t end_pos,
+                                                              size_t n_variants, T* out,
+                                                              size_t out_stride,
+                                                              size_t num_threads,
+                                                              MetadataReadyFn on_metadata,
+                                                              void* context) {
+        const RowSource scan = [&](const RowVisitor& visit) {
+            return bgi.for_each_in_region(chromosome, start_pos, end_pos, visit);
+        };
+        return read_decode_rows_streaming(scan, n_variants, out, out_stride, num_threads,
+                                          on_metadata, context);
+    }
+
+    // Rows already queried (a variant filter's matches), decoded in their order.
+    template <typename T>
+    std::vector<VariantMetadata> read_decode_infos_streaming(const index::VariantInfo* infos,
+                                                             size_t n_variants, T* out,
+                                                             size_t out_stride,
+                                                             size_t num_threads,
+                                                             MetadataReadyFn on_metadata,
+                                                             void* context) {
+        const RowSource scan = [infos, n_variants](const RowVisitor& visit) {
+            for (size_t i = 0; i < n_variants; ++i) {
+                index::VariantInfo info = infos[i];
+                if (!visit(info)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        return read_decode_rows_streaming(scan, n_variants, out, out_stride, num_threads,
+                                          on_metadata, context);
     }
 
     // Batched parallel read + decode of a sample-FILTERED (cohort) block. Variant
@@ -1150,9 +2280,10 @@ class BgenReaderImpl::Impl {
             [&](size_t i, const uint8_t* buf, size_t size, const CompressedJob& j,
                 ::lazybgen::bgen::LayoutType layout, uint32_t n_samples) {
                 T* column = out + i * out_stride;
+                ::lazybgen::bgen::ColumnStats fused;
                 filtered_decode_into(column, buf, size, layout, n_samples, j.n_alleles,
-                                     sample_indices, n_indices);
-                per_variant[i] = scan_dosages(column, static_cast<size_t>(n_indices));
+                                     sample_indices, n_indices, &fused);
+                per_variant[i] = column_stats(fused, column, static_cast<size_t>(n_indices));
             },
             out_stride * sizeof(T));
         last_block_stats_ = combine_dosage_stats(per_variant);
@@ -1166,22 +2297,16 @@ class BgenReaderImpl::Impl {
         return num_threads_;
     }
 
-    // Select the decode backend. The multi-variant block path
+    // Select the decode route. The multi-variant block path
     // (read_decode_block_*) reads num_threads() directly and runs its own
-    // parallel inflate, so the stored decompressor_ only backs the
-    // single-variant fallback, where a sequential decode is what we want
-    // regardless of type. The recorded type is purely the routing flag the
-    // Cython layer reads to send multi-variant loads through the parallel block
-    // path ('parallel') or the per-variant loop ('sequential').
+    // parallel inflate; single-variant loads always take decode_variant. The
+    // recorded type is purely the routing flag the Cython layer reads to send
+    // multi-variant loads through the parallel block path ('parallel') or the
+    // per-variant loop ('sequential').
     void set_decompressor_type(const std::string& type) {
-        // Reject before mutating any state so decompressor_type() never reports
-        // a rejected value (atomic rejection).
         if (type != "sequential" && type != "parallel") {
             throw std::runtime_error("Unknown decompressor type: " + type);
         }
-        decompress::VariantDecompressor::Config config;
-        config.validate_size = true;
-        decompressor_ = decompress::create_sequential_decompressor(file_reader_.get(), config);
         decompressor_type_ = type;
     }
 
@@ -1193,6 +2318,11 @@ class BgenReaderImpl::Impl {
     // Set the worker-thread count used by the parallel block decode path.
     void set_num_threads(size_t n) {
         num_threads_ = n;
+    }
+
+    void set_progress_hook(BgenReaderImpl::ProgressHook hook, void* context) {
+        progress_hook_ = hook;
+        progress_context_ = context;
     }
 
     // Size the remote readahead block (bytes) to the access pattern. No-op for
@@ -1224,10 +2354,9 @@ class BgenReaderImpl::Impl {
                 file_reader_.reset();
             }
         }
-        if (bgi_reader_) {
-            bgi_reader_.reset();
-        }
-        decompressor_.reset();
+        serial_scratch_.reset();
+        serial_scratch_size_ = 0;
+        std::vector<uint8_t>().swap(serial_record_);
         is_open_ = false;
     }
 
@@ -1291,16 +2420,6 @@ class BgenReaderImpl::Impl {
         header_.has_sample_ids = parsed_header.has_sample_ids;
     }
 
-    // Open BGI index
-    void open_index() {
-        try {
-            // BGI path should already be local (Python handles GCS download)
-            bgi_reader_ = std::unique_ptr<BgiReader>(new BgiReader(bgi_filename_));
-        } catch (const std::exception& e) {
-            throw std::runtime_error("Failed to open BGI index: " + std::string(e.what()));
-        }
-    }
-
     // Check the embedded sample-ID block's shape without building the IDs.
     // Building one string per sample is the bulk of opening a biobank-scale
     // file, and a reader given a .sample file never uses them, so sample_ids()
@@ -1340,11 +2459,11 @@ class BgenReaderImpl::Impl {
             }
             sample_block_pos_ = sample_block_pos;
             sample_block_size_ = block_size;
-            if (is_remote_scheme(filename_)) {
+            if (is_remote_scheme(filename_) && !embedded_ids_discarded_) {
                 sample_block_bytes_.resize(block_size);
                 std::memcpy(sample_block_bytes_.data(), prefix, 8);
                 const size_t rest = static_cast<size_t>(block_size - 8);
-                if (rest > 0 && file_reader_->read(sample_block_bytes_.data() + 8, rest) < rest) {
+                if (rest > 0 && file_reader_->read_exact(sample_block_bytes_.data() + 8, rest) < rest) {
                     throw std::runtime_error("Failed to read sample block");
                 }
             }
@@ -1410,22 +2529,10 @@ class BgenReaderImpl::Impl {
         }
     }
 
-    // Create default decompressor
-    void create_default_decompressor() {
-        decompress::VariantDecompressor::Config config;
-        config.validate_size = true;
-
-        // Use the sequential decompressor by default
-        decompressor_ = decompress::create_sequential_decompressor(file_reader_.get(), config);
-        decompressor_type_ = "sequential";
-    }
-
    private:
     std::string filename_;
     std::string bgi_filename_;
     std::unique_ptr<FileReader> file_reader_;
-    std::unique_ptr<BgiReader> bgi_reader_;
-    std::unique_ptr<decompress::VariantDecompressor> decompressor_;
     BgenHeader header_;
     std::vector<std::string> sample_ids_;
     std::unique_ptr<FileReader> id_reader_;    // kept by close() for unread IDs
@@ -1438,15 +2545,23 @@ class BgenReaderImpl::Impl {
                                   -std::numeric_limits<double>::infinity(), false};
     bool is_open_;
     size_t num_threads_ = 0;
+    BgenReaderImpl::ProgressHook progress_hook_ = nullptr;  // see set_progress_hook
+    void* progress_context_ = nullptr;
     std::string decompressor_type_;
+    // decode_variant's inflate buffer, allocated on first use and grown to the
+    // largest block seen; and the record buffer for readers without views.
+    std::unique_ptr<uint8_t[]> serial_scratch_;
+    size_t serial_scratch_size_ = 0;
+    std::vector<uint8_t> serial_record_;
 };
 
 // BgenReaderImpl public methods (forwarding to pimpl)
 
 BgenReaderImpl::BgenReaderImpl(const std::string& filename, const std::string& bgi_filename,
-                               PyObject* storage_options, const std::string& remote_transport)
-    : pimpl_(std::unique_ptr<Impl>(
-          new Impl(filename, bgi_filename, storage_options, remote_transport))) {}
+                               PyObject* storage_options, const std::string& remote_transport,
+                               bool skip_embedded_sample_ids)
+    : pimpl_(std::unique_ptr<Impl>(new Impl(filename, bgi_filename, storage_options,
+                                            remote_transport, skip_embedded_sample_ids))) {}
 
 BgenReaderImpl::~BgenReaderImpl() = default;
 
@@ -1467,9 +2582,16 @@ std::vector<VariantMetadata> BgenReaderImpl::build_metadata_from_index(
     return pimpl_->build_metadata_from_index(infos, n);
 }
 
-std::unique_ptr<decompress::DecompressedData> BgenReaderImpl::read_variant_genotypes(
-    const VariantMetadata& metadata) {
-    return pimpl_->read_variant_genotypes(metadata);
+::lazybgen::bgen::ColumnStats BgenReaderImpl::decode_variant(const VariantMetadata& metadata,
+                                                             const int* sample_indices,
+                                                             int n_indices, float* out) {
+    return pimpl_->decode_variant<float>(metadata, sample_indices, n_indices, out);
+}
+
+::lazybgen::bgen::ColumnStats BgenReaderImpl::decode_variant(const VariantMetadata& metadata,
+                                                             const int* sample_indices,
+                                                             int n_indices, double* out) {
+    return pimpl_->decode_variant<double>(metadata, sample_indices, n_indices, out);
 }
 
 void BgenReaderImpl::read_decode_block_parallel(const VariantMetadata* block, size_t n_variants,
@@ -1482,6 +2604,64 @@ void BgenReaderImpl::read_decode_block_parallel(const VariantMetadata* block, si
                                                 double* out, size_t out_stride,
                                                 size_t num_threads) {
     pimpl_->read_decode_block_parallel<double>(block, n_variants, out, out_stride, num_threads);
+}
+
+bool BgenReaderImpl::supports_streaming_decode() const {
+    return pimpl_->supports_streaming_decode();
+}
+
+bool BgenReaderImpl::streams_ranges() const {
+    return pimpl_->streams_ranges();
+}
+
+void* BgenReaderImpl::take_pending_interrupt() {
+    return pimpl_->take_pending_interrupt();
+}
+
+std::vector<VariantMetadata> BgenReaderImpl::read_decode_all_streaming(
+    index::BgiReader& bgi, size_t n_variants, float* out, size_t out_stride, size_t num_threads,
+    MetadataReadyFn on_metadata, void* context) {
+    return pimpl_->read_decode_all_streaming<float>(bgi, n_variants, out, out_stride, num_threads,
+                                                    on_metadata, context);
+}
+
+std::vector<VariantMetadata> BgenReaderImpl::read_decode_all_streaming(
+    index::BgiReader& bgi, size_t n_variants, double* out, size_t out_stride, size_t num_threads,
+    MetadataReadyFn on_metadata, void* context) {
+    return pimpl_->read_decode_all_streaming<double>(bgi, n_variants, out, out_stride, num_threads,
+                                                     on_metadata, context);
+}
+
+std::vector<VariantMetadata> BgenReaderImpl::read_decode_region_streaming(
+    index::BgiReader& bgi, const std::string& chromosome, uint32_t start_pos, uint32_t end_pos,
+    size_t n_variants, float* out, size_t out_stride, size_t num_threads,
+    MetadataReadyFn on_metadata, void* context) {
+    return pimpl_->read_decode_region_streaming<float>(bgi, chromosome, start_pos, end_pos,
+                                                       n_variants, out, out_stride, num_threads,
+                                                       on_metadata, context);
+}
+
+std::vector<VariantMetadata> BgenReaderImpl::read_decode_region_streaming(
+    index::BgiReader& bgi, const std::string& chromosome, uint32_t start_pos, uint32_t end_pos,
+    size_t n_variants, double* out, size_t out_stride, size_t num_threads,
+    MetadataReadyFn on_metadata, void* context) {
+    return pimpl_->read_decode_region_streaming<double>(bgi, chromosome, start_pos, end_pos,
+                                                        n_variants, out, out_stride, num_threads,
+                                                        on_metadata, context);
+}
+
+std::vector<VariantMetadata> BgenReaderImpl::read_decode_rows_streaming(
+    const index::VariantInfo* infos, size_t n_variants, float* out, size_t out_stride,
+    size_t num_threads, MetadataReadyFn on_metadata, void* context) {
+    return pimpl_->read_decode_infos_streaming<float>(infos, n_variants, out, out_stride,
+                                                      num_threads, on_metadata, context);
+}
+
+std::vector<VariantMetadata> BgenReaderImpl::read_decode_rows_streaming(
+    const index::VariantInfo* infos, size_t n_variants, double* out, size_t out_stride,
+    size_t num_threads, MetadataReadyFn on_metadata, void* context) {
+    return pimpl_->read_decode_infos_streaming<double>(infos, n_variants, out, out_stride,
+                                                       num_threads, on_metadata, context);
 }
 
 void BgenReaderImpl::read_decode_block_filtered_parallel(const VariantMetadata* block,
@@ -1520,6 +2700,10 @@ std::string BgenReaderImpl::decompressor_type() const {
 
 void BgenReaderImpl::set_num_threads(size_t n) {
     pimpl_->set_num_threads(n);
+}
+
+void BgenReaderImpl::set_progress_hook(ProgressHook hook, void* context) {
+    pimpl_->set_progress_hook(hook, context);
 }
 
 bool BgenReaderImpl::is_open() const {

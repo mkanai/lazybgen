@@ -332,10 +332,8 @@ extensions = [
             "lazybgen/format/genotype_parser_simd.cpp",
             # IO
             "lazybgen/io/fsspec_file_reader.cpp",
-            # Decompression architecture
-            "lazybgen/decompress/decompressor_factory.cpp",
+            # Decompression (zlib / zstd kernels)
             "lazybgen/decompress/compression_utils.cpp",
-            "lazybgen/decompress/sequential_decompressor.cpp",
         ],
         include_dirs=[
             np.get_include(),

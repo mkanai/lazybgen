@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -73,11 +74,40 @@ class BgiReader {
                                           uint32_t end_pos);
 
     /**
-     * Get all variant info efficiently
+     * Number of rows query_region would return for the same arguments
+     */
+    size_t count_region(const std::string& chromosome, uint32_t start_pos, uint32_t end_pos);
+
+    /**
+     * Whether the region query and its count use an index on chromosome and
+     * position (true for bgenix indexes) rather than a full table scan
+     */
+    bool region_query_uses_index();
+
+    /**
+     * Call fn on each row of query_region, in the same order, as it comes out of
+     * the index. Stops early when fn returns false.
+     *
+     * @return true if every row was visited, false if fn stopped the scan
+     */
+    bool for_each_in_region(const std::string& chromosome, uint32_t start_pos, uint32_t end_pos,
+                            const std::function<bool(VariantInfo&)>& fn);
+
+    /**
+     * Get all variant info, ordered by file offset
      *
      * @return Vector of all variant information
      */
     std::vector<VariantInfo> get_all_variants();
+
+    /**
+     * Call fn on each variant as its row comes out of the index (no vector of
+     * all rows is built), in the table's storage order, which is not
+     * necessarily file order. Stops early when fn returns false.
+     *
+     * @return true if every row was visited, false if fn stopped the scan
+     */
+    bool for_each_variant_in_storage_order(const std::function<bool(VariantInfo&)>& fn);
 
     /**
      * Get total number of variants in the index

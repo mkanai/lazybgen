@@ -147,12 +147,6 @@ CompressionResult decompress_zstd(const uint8_t* compressed, size_t compressed_s
     return CompressionResult(true, "", result);
 }
 
-bool initialize_compression_libraries() {
-    // Both libdeflate and zstd are statically linked and don't require
-    // explicit initialization in our case
-    return true;
-}
-
 }  // namespace decompress
 }  // namespace bgen
 }  // namespace lazybgen
