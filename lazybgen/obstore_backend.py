@@ -207,14 +207,20 @@ _default_project_cache: Dict[Tuple[Any, ...], str] = {}
 
 # What google.auth.default() takes the project from: the credentials file, the
 # project variables, and the gcloud configuration (its active name and file).
-_PROJECT_ENV = ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT",
-                "CLOUDSDK_CORE_PROJECT", "CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CONFIG")
+_PROJECT_ENV = (
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT",
+    "CLOUDSDK_ACTIVE_CONFIG_NAME",
+    "CLOUDSDK_CONFIG",
+)
 
 
 def _project_cache_key() -> Tuple[Any, ...]:
     env = tuple(os.environ.get(v) for v in _PROJECT_ENV)
-    config_dir = os.environ.get("CLOUDSDK_CONFIG") or os.path.join(
-        os.path.expanduser("~"), ".config", "gcloud")
+    config_dir = os.environ.get("CLOUDSDK_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "gcloud")
+
     def mtime(path: Optional[str]) -> Optional[int]:
         try:
             return os.stat(path).st_mtime_ns if path else None

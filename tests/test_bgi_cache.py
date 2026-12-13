@@ -10,18 +10,17 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from lazybgen.remote import _versioned_bgi_path
-
-_INFO = {"size": 13, "etag": "e1"}
-_ID = "size=13|etag=e1"
-
 from lazybgen.remote import (
     _local_bgi_cache_path,
     _storage_options_discriminator,
+    _versioned_bgi_path,
     clear_bgi_cache,
     ensure_local_bgi,
     get_bgi_cache_info,
 )
+
+_INFO = {"size": 13, "etag": "e1"}
+_ID = "size=13|etag=e1"
 
 # ==================== Memory cache ====================
 

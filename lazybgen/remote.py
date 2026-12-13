@@ -351,9 +351,7 @@ def ensure_local_bgi(bgi_path: str, storage_options: Optional[Dict] = None, back
     entry = _bgi_memory_cache.get(mem_key)
     if entry is not None:
         cached_path, checked_at = entry
-    if (entry is not None
-            and time.monotonic() - checked_at < _BGI_RECHECK_SECONDS
-            and os.path.exists(cached_path)):
+    if entry is not None and time.monotonic() - checked_at < _BGI_RECHECK_SECONDS and os.path.exists(cached_path):
         logger.debug(f"Using BGI from memory cache: {cached_path}")
         return cached_path
 
@@ -535,10 +533,12 @@ def _is_permanent_error(e: BaseException) -> bool:
     message = str(e)
     # gcsfs raises a plain OSError("Forbidden: ...") for a 403. A failed
     # certificate check reads as OpenSSL's text, or rustls's under obstore.
-    return ((isinstance(e, OSError) and message.startswith("Forbidden"))
-            or "CERTIFICATE_VERIFY_FAILED" in message
-            or "certificate verify failed" in message
-            or "InvalidCertificate" in message)
+    return (
+        (isinstance(e, OSError) and message.startswith("Forbidden"))
+        or "CERTIFICATE_VERIFY_FAILED" in message
+        or "certificate verify failed" in message
+        or "InvalidCertificate" in message
+    )
 
 
 def clear_bgi_cache() -> None:

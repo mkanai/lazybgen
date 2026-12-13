@@ -31,9 +31,7 @@ def _key_order_offsets(bgi):
 
 def _file_order_rows(bgi):
     with sqlite3.connect(str(bgi)) as con:
-        return con.execute(
-            "SELECT position, rsid FROM Variant ORDER BY file_start_position"
-        ).fetchall()
+        return con.execute("SELECT position, rsid FROM Variant ORDER BY file_start_position").fetchall()
 
 
 def _assert_same(a, b):

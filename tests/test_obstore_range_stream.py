@@ -16,14 +16,13 @@ import time
 import numpy as np
 import pytest
 from lazybgen.reader import BgenReader
-
-from lazybgen import obstore_backend
-
 from test_obstore_remote_reads import (  # noqa: F401  (fixture)
     LOCAL_BGEN,
     _open_remote,
     stand_in_obstore,
 )
+
+from lazybgen import obstore_backend
 
 MAX_REQUESTS = 4
 
@@ -165,9 +164,7 @@ def test_a_failed_request_mid_stream_raises_and_the_reader_recovers(
     _assert_same(got, _local(dtype=np.float64))
 
 
-def test_an_interrupt_during_a_fetch_is_raised_as_itself(
-    small_limits, stand_in_obstore, monkeypatch  # noqa: F811
-):
+def test_an_interrupt_during_a_fetch_is_raised_as_itself(small_limits, stand_in_obstore, monkeypatch):  # noqa: F811
     import obstore
 
     original = obstore.get_range
@@ -202,9 +199,7 @@ def test_a_finished_load_runs_no_python_in_cleanup(small_limits, stand_in_obstor
     _assert_same(got, _local(dtype=np.float64))
 
 
-def test_an_interrupt_while_abandoning_a_stream_is_raised(
-    small_limits, stand_in_obstore, monkeypatch  # noqa: F811
-):
+def test_an_interrupt_while_abandoning_a_stream_is_raised(small_limits, stand_in_obstore, monkeypatch):  # noqa: F811
     import obstore
 
     original = obstore.get_range
@@ -459,8 +454,7 @@ def test_a_failed_piece_fails_the_download(stand_in_obstore, monkeypatch, tmp_pa
 
     monkeypatch.setattr(obstore, "get", fails)
     with pytest.raises(RuntimeError, match="piece went away"):
-        obstore_backend.ObstoreFileSystem().download(
-            _open_remote.__globals__["REMOTE_URL"], str(tmp_path / "copy.bin"))
+        obstore_backend.ObstoreFileSystem().download(_open_remote.__globals__["REMOTE_URL"], str(tmp_path / "copy.bin"))
 
 
 def test_a_file_replaced_during_a_download_fails_it(stand_in_obstore, monkeypatch, tmp_path):  # noqa: F811
@@ -473,7 +467,9 @@ def test_a_file_replaced_during_a_download_fails_it(stand_in_obstore, monkeypatc
         fs.download(url, str(tmp_path / "copy.bin"))
 
 
-def test_progress_with_one_worker_and_everything_fetched_at_once(small_limits, stand_in_obstore, monkeypatch):  # noqa: F811
+def test_progress_with_one_worker_and_everything_fetched_at_once(
+    small_limits, stand_in_obstore, monkeypatch  # noqa: F811
+):
     """With one decode worker and the whole selection fetched at once (the
     drain after the fetch loop), progress still rises and ends at the total.
     (The fixture decodes too fast to show the 100 ms reports mid-drain.)"""
