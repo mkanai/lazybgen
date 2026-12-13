@@ -39,8 +39,10 @@ def test_stats_match_the_returned_array(fname, dtype, num_threads):
         stats = reader.last_dosage_stats
 
     if stats is None:
-        # Documented: the per-variant serial loop collects nothing, and a caller
-        # must then scan the array itself. That is a valid answer, not a failure.
+        # Documented: a per-variant serial load of data whose kernel gathers no
+        # summary (32-bit unphased, v1.1) reports None, and a caller must then
+        # scan the array itself. That is a valid answer, not a failure.
+        assert num_threads == 1 and "32bits" in fname
         return
 
     got_min, got_max, got_nan = stats

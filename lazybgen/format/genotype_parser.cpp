@@ -25,108 +25,6 @@ inline uint32_t read_bits_le(const uint8_t* data, uint64_t bit_offset, uint8_t n
 }
 }  // namespace
 
-// GenotypeData member implementations
-void GenotypeData::extract_dosages_filtered(const int* sample_indices, int n_indices,
-                                            float* output) const {
-    if (n_alleles != 2) {
-        throw std::runtime_error("Dosage computation only supported for biallelic variants");
-    }
-
-    for (int i = 0; i < n_indices; ++i) {
-        int idx = sample_indices[i];
-        if (idx < 0 || idx >= static_cast<int>(n_samples)) {
-            throw std::runtime_error("Sample index out of bounds");
-        }
-
-        if (missing[idx]) {
-            output[i] = std::nanf("");
-        } else {
-            size_t offset = static_cast<size_t>(idx) * 3;
-            output[i] = probabilities[offset + 1] + 2.0f * probabilities[offset + 2];
-        }
-    }
-}
-
-// GenotypeParser implementations
-std::unique_ptr<GenotypeData> GenotypeParser::parse_v11(const uint8_t* buffer, size_t size,
-                                                       uint32_t n_samples) {
-    auto data = std::unique_ptr<GenotypeData>(new GenotypeData());
-    data->n_samples = n_samples;
-    data->n_alleles = 2;  // v1.1 is always biallelic
-    data->phased = false;
-    data->constant_ploidy = true;
-    data->min_ploidy = 2;
-    data->max_ploidy = 2;
-
-    // v1.1 format: 6 bytes per sample
-    if (size < static_cast<size_t>(n_samples) * 6) {
-        throw std::runtime_error("Buffer too small for v1.1 genotype data");
-    }
-
-    data->ploidy.resize(n_samples, 2);
-    data->probabilities.resize(n_samples * 3);
-    data->missing.resize(n_samples);
-
-    const uint8_t* ptr = buffer;
-
-    for (uint32_t i = 0; i < n_samples; ++i) {
-        // Read 3 probabilities (2 bytes each)
-        uint16_t prob_aa = read_le<uint16_t>(ptr);
-        ptr += 2;
-        uint16_t prob_ab = read_le<uint16_t>(ptr);
-        ptr += 2;
-        uint16_t prob_bb = read_le<uint16_t>(ptr);
-        ptr += 2;
-
-        // Check for missing data (all probs = 0)
-        if (prob_aa == 0 && prob_ab == 0 && prob_bb == 0) {
-            data->missing[i] = true;
-            data->probabilities[i * 3] = 0.0f;
-            data->probabilities[i * 3 + 1] = 0.0f;
-            data->probabilities[i * 3 + 2] = 0.0f;
-        } else {
-            data->missing[i] = false;
-            // The spec scales each stored integer by 1/32768 (exact: a power of
-            // two); the three need not sum to exactly 1.
-            data->probabilities[i * 3] = prob_aa * kV11Scale;
-            data->probabilities[i * 3 + 1] = prob_ab * kV11Scale;
-            data->probabilities[i * 3 + 2] = prob_bb * kV11Scale;
-        }
-    }
-
-    return data;
-}
-
-std::unique_ptr<GenotypeData> GenotypeParser::parse(const uint8_t* buffer, size_t size,
-                                                    LayoutType layout, CompressionType compression,
-                                                    uint32_t n_samples, uint16_t n_alleles) {
-    // Handle decompression if needed
-    std::vector<uint8_t> decompressed;
-    const uint8_t* data_ptr = buffer;
-    size_t data_size = size;
-
-    if (compression != CompressionType::None) {
-        // For now, throw an error - decompression should be handled externally
-        throw std::runtime_error("Compressed genotype data should be decompressed before parsing");
-    }
-
-    return parse_decompressed(data_ptr, data_size, layout, n_samples, n_alleles);
-}
-
-std::unique_ptr<GenotypeData> GenotypeParser::parse_decompressed(const uint8_t* buffer, size_t size,
-                                                                LayoutType layout,
-                                                                uint32_t n_samples,
-                                                                uint16_t n_alleles) {
-    (void)n_alleles;
-    if (layout == LayoutType::V11) {
-        return parse_v11(buffer, size, n_samples);
-    }
-    // v1.2/v1.3 dosages are computed via the dedicated compute_dosages_v12_direct /
-    // compute_dosages_v12_filtered fast paths; the generic parse path only handles
-    // v1.1, so anything else here is unexpected.
-    throw std::runtime_error("Generic genotype parsing is only supported for BGEN v1.1");
-}
-
 void GenotypeParser::compute_dosages_v11_direct(const uint8_t* buffer, size_t size, uint32_t n_samples,
                                              float* output) {
     if (size < static_cast<size_t>(n_samples) * 6) {
@@ -252,7 +150,8 @@ LAZYBGEN_ALWAYS_INLINE void GenotypeParser::compute_dosages_v12_direct_body(
         // accepts any bits-per-probability in [1,32].
         size_t header_bytes = static_cast<size_t>(ptr - buffer);
         compute_dosages_v12_phased(missing_data_ptr, ptr, size - header_bytes, n_samples,
-                                bits_per_prob, nullptr, 0, output);
+                                   bits_per_prob, nullptr, 0, output)
+            .to(stats);
         return;
     }
 
@@ -321,10 +220,10 @@ LAZYBGEN_ALWAYS_INLINE void GenotypeParser::compute_dosages_v12_direct_body(
     }
 }
 
-void GenotypeParser::compute_dosages_v12_filtered(const uint8_t* buffer, size_t size,
-                                               uint32_t n_samples, uint16_t n_alleles,
-                                               const int* sample_indices, int n_indices,
-                                               float* output) {
+DosageRange GenotypeParser::compute_dosages_v12_filtered(const uint8_t* buffer, size_t size,
+                                                        uint32_t n_samples, uint16_t n_alleles,
+                                                        const int* sample_indices, int n_indices,
+                                                        float* output) {
     if (n_alleles != 2) {
         throw std::runtime_error(
             "Filtered dosage computation only supported for biallelic variants");
@@ -394,9 +293,8 @@ void GenotypeParser::compute_dosages_v12_filtered(const uint8_t* buffer, size_t 
         // probabilities into alt-allele dosages. Accepts any bits-per-probability
         // in [1,32] via a general bit reader.
         size_t header_bytes = static_cast<size_t>(ptr - buffer);
-        compute_dosages_v12_phased(missing_data_ptr, ptr, size - header_bytes, n_samples,
-                                bits_per_prob, sample_indices, n_indices, output);
-        return;
+        return compute_dosages_v12_phased(missing_data_ptr, ptr, size - header_bytes, n_samples,
+                                          bits_per_prob, sample_indices, n_indices, output);
     }
 
     if (bits_per_prob != 8 && bits_per_prob != 16 && bits_per_prob != 32) {
@@ -419,80 +317,14 @@ void GenotypeParser::compute_dosages_v12_filtered(const uint8_t* buffer, size_t 
         throw std::runtime_error("Buffer too small for v1.2 genotype data");
     }
 
-    // The SIMD helpers index missing_mask[idx] and prob_data + idx * stride
-    // directly with no bounds check, so an out-of-range sample index would be an
-    // out-of-bounds read. The scalar contract emits NaN for such indices instead.
-    // Validate up front: only take the SIMD fast path when every requested index
-    // is in range; otherwise fall through to the scalar loop, which handles
-    // out-of-range indices by emitting NaN.
-    bool all_indices_in_range = true;
-    for (int idx = 0; idx < n_indices; ++idx) {
-        int sample_idx = sample_indices[idx];
-        if (sample_idx < 0 || sample_idx >= static_cast<int>(n_samples)) {
-            all_indices_in_range = false;
-            break;
-        }
-    }
-
-    // Check if we can use SIMD for filtered computation
-    if (all_indices_in_range && can_use_simd_dosage()) {
-        // Use SIMD-optimized filtered computation
-        simd::compute_dosages_filtered_simd(prob_data_ptr, output, sample_indices, n_indices,
-                                            bits_per_prob, missing_data_ptr);
-        return;
-    }
-
-    // Fallback to scalar processing
-    // Process only requested samples
-    for (int idx = 0; idx < n_indices; ++idx) {
-        int sample_idx = sample_indices[idx];
-
-        // Validate sample index
-        if (sample_idx < 0 || sample_idx >= static_cast<int>(n_samples)) {
-            output[idx] = std::nanf("");
-            continue;
-        }
-
-        // Check if sample is missing. BGEN v1.2/v1.3 stores one byte per sample
-        // (high bit 0x80 = missing, low 6 bits = ploidy) for both constant and
-        // variable ploidy, so the read is the same in both cases.
-        bool is_missing = (missing_data_ptr[sample_idx] & 0x80) != 0;
-
-        if (is_missing) {
-            output[idx] = std::nanf("");
-            continue;
-        }
-
-        // Calculate offset to this sample's probability data
-        const uint8_t* sample_prob_ptr = prob_data_ptr;
-
-        if (bits_per_prob == 8) {
-            // 2 bytes per sample
-            sample_prob_ptr += static_cast<size_t>(sample_idx) * 2;
-
-            uint8_t prob_aa = sample_prob_ptr[0];
-            uint8_t prob_ab = sample_prob_ptr[1];
-            output[idx] = decode_dosage_8bit<float>(prob_aa, prob_ab);
-        } else if (bits_per_prob == 16) {
-            // 4 bytes per sample
-            sample_prob_ptr += static_cast<size_t>(sample_idx) * 4;
-
-            uint16_t prob_aa = read_le<uint16_t>(sample_prob_ptr);
-            uint16_t prob_ab = read_le<uint16_t>(sample_prob_ptr + 2);
-            output[idx] = decode_dosage_16bit<float>(prob_aa, prob_ab);
-        } else {  // 32 bits
-            // 8 bytes per sample
-            sample_prob_ptr += static_cast<size_t>(sample_idx) * 8;
-
-            uint32_t prob_aa = read_le<uint32_t>(sample_prob_ptr);
-            uint32_t prob_ab = read_le<uint32_t>(sample_prob_ptr + 4);
-            output[idx] = decode_dosage_32bit<float>(prob_aa, prob_ab);
-        }
-    }
+    // Every index is in [0, n_samples) (see compute_dosages_filtered). The
+    // kernels pick AVX2, NEON, or their scalar loop themselves.
+    return simd::compute_dosages_filtered_simd(prob_data_ptr, output, sample_indices, n_indices,
+                                               bits_per_prob, missing_data_ptr);
 }
 
 template <typename T>
-LAZYBGEN_ALWAYS_INLINE void GenotypeParser::compute_dosages_v12_phased_body(
+LAZYBGEN_ALWAYS_INLINE DosageRange GenotypeParser::compute_dosages_v12_phased_body(
     const uint8_t* missing_ptr, const uint8_t* prob_ptr, size_t prob_bytes_available,
     uint32_t n_samples, uint8_t bits_per_prob, const int* sample_indices, int n_indices,
     T* output) {
@@ -530,20 +362,21 @@ LAZYBGEN_ALWAYS_INLINE void GenotypeParser::compute_dosages_v12_phased_body(
         return static_cast<float>(dosage);
     };
 
+    DosageRange r;
     if (sample_indices == nullptr) {
         for (uint32_t s = 0; s < n_samples; ++s) {
-            output[s] = static_cast<T>(dosage_for(s));
+            const float v = dosage_for(s);
+            output[s] = static_cast<T>(v);
+            r.add(v);
         }
     } else {
         for (int i = 0; i < n_indices; ++i) {
-            int sidx = sample_indices[i];
-            if (sidx < 0 || sidx >= static_cast<int>(n_samples)) {
-                output[i] = static_cast<T>(std::nanf(""));
-            } else {
-                output[i] = static_cast<T>(dosage_for(static_cast<uint32_t>(sidx)));
-            }
+            const float v = dosage_for(static_cast<uint32_t>(sample_indices[i]));
+            output[i] = static_cast<T>(v);
+            r.add(v);
         }
     }
+    return r;
 }
 
 void GenotypeParser::compute_dosages_v11_typed(const uint8_t* buffer, size_t size, uint32_t n_samples,
@@ -619,11 +452,12 @@ void GenotypeParser::compute_dosages_direct(const uint8_t* buffer, size_t size, 
 void GenotypeParser::compute_dosages_filtered(const uint8_t* buffer, size_t size, LayoutType layout,
                                             CompressionType compression, uint32_t n_samples,
                                             uint16_t n_alleles, const int* sample_indices,
-                                            int n_indices, float* output) {
+                                            int n_indices, float* output, ColumnStats* stats) {
     // Use optimized implementation for v1.2 that only processes requested samples
     if (layout == LayoutType::V12 && compression == CompressionType::None) {
         compute_dosages_v12_filtered(buffer, size, n_samples, n_alleles, sample_indices, n_indices,
-                                  output);
+                                     output)
+            .to(stats);
         return;
     }
 
@@ -633,31 +467,31 @@ void GenotypeParser::compute_dosages_filtered(const uint8_t* buffer, size_t size
         if (size < static_cast<size_t>(n_samples) * 6) {
             throw std::runtime_error("Buffer too small for v1.1 genotype data");
         }
+        DosageRange r;
         for (int i = 0; i < n_indices; ++i) {
-            const int idx = sample_indices[i];
-            if (idx < 0 || static_cast<uint32_t>(idx) >= n_samples) {
-                throw std::runtime_error("Sample index out of bounds");
-            }
-            const uint8_t* p = buffer + static_cast<size_t>(idx) * 6;
-            output[i] = decode_dosage_v11(read_le<uint16_t>(p), read_le<uint16_t>(p + 2),
-                                          read_le<uint16_t>(p + 4));
+            const uint8_t* p = buffer + static_cast<size_t>(sample_indices[i]) * 6;
+            const float v = decode_dosage_v11(read_le<uint16_t>(p), read_le<uint16_t>(p + 2),
+                                              read_le<uint16_t>(p + 4));
+            output[i] = v;
+            r.add(v);
         }
+        r.to(stats);
         return;
     }
 
-    // Anything else falls back to full parsing
-    // (compressed data should already be decompressed before reaching here)
-    auto data = parse(buffer, size, layout, compression, n_samples, n_alleles);
-    data->extract_dosages_filtered(sample_indices, n_indices, output);
+    // Every caller passes an inflated (CompressionType::None) v1.1 or v1.2
+    // block, so nothing else reaches here.
+    throw std::runtime_error(
+        "Filtered dosage computation needs a decompressed v1.1 or v1.2 genotype block");
 }
 
 #ifdef LAZYBGEN_X86_AVX2
 template <typename T>
-LAZYBGEN_TARGET_AVX2 void GenotypeParser::compute_dosages_v12_phased_avx2(
+LAZYBGEN_TARGET_AVX2 DosageRange GenotypeParser::compute_dosages_v12_phased_avx2(
     const uint8_t* missing_ptr, const uint8_t* prob_ptr, size_t prob_bytes_available,
     uint32_t n_samples, uint8_t bits_per_prob, const int* sample_indices, int n_indices,
     T* output) {
-    compute_dosages_v12_phased_body<T>(missing_ptr, prob_ptr, prob_bytes_available, n_samples,
+    return compute_dosages_v12_phased_body<T>(missing_ptr, prob_ptr, prob_bytes_available, n_samples,
                                        bits_per_prob, sample_indices, n_indices, output);
 }
 #endif
@@ -665,27 +499,27 @@ LAZYBGEN_TARGET_AVX2 void GenotypeParser::compute_dosages_v12_phased_avx2(
 // Phased decode, dispatched like compute_dosages_v12_direct: the AVX2/FMA build
 // of the same body when the CPU has it, as 0.2.x compiled it everywhere.
 template <typename T>
-void GenotypeParser::compute_dosages_v12_phased(const uint8_t* missing_ptr, const uint8_t* prob_ptr,
-                                             size_t prob_bytes_available, uint32_t n_samples,
-                                             uint8_t bits_per_prob, const int* sample_indices,
-                                             int n_indices, T* output) {
+DosageRange GenotypeParser::compute_dosages_v12_phased(const uint8_t* missing_ptr,
+                                                       const uint8_t* prob_ptr,
+                                                       size_t prob_bytes_available,
+                                                       uint32_t n_samples, uint8_t bits_per_prob,
+                                                       const int* sample_indices, int n_indices,
+                                                       T* output) {
 #ifdef LAZYBGEN_X86_AVX2
     if (cpu_has_avx2()) {
-        compute_dosages_v12_phased_avx2<T>(missing_ptr, prob_ptr, prob_bytes_available, n_samples,
-                                           bits_per_prob, sample_indices, n_indices, output);
-        return;
+        return compute_dosages_v12_phased_avx2<T>(missing_ptr, prob_ptr, prob_bytes_available,
+                                                  n_samples, bits_per_prob, sample_indices,
+                                                  n_indices, output);
     }
 #endif
-    compute_dosages_v12_phased_body<T>(missing_ptr, prob_ptr, prob_bytes_available, n_samples,
+    return compute_dosages_v12_phased_body<T>(missing_ptr, prob_ptr, prob_bytes_available, n_samples,
                                        bits_per_prob, sample_indices, n_indices, output);
 }
 
-template void GenotypeParser::compute_dosages_v12_phased<float>(const uint8_t*, const uint8_t*,
-                                                             size_t, uint32_t, uint8_t, const int*,
-                                                             int, float*);
-template void GenotypeParser::compute_dosages_v12_phased<double>(const uint8_t*, const uint8_t*,
-                                                              size_t, uint32_t, uint8_t,
-                                                              const int*, int, double*);
+template DosageRange GenotypeParser::compute_dosages_v12_phased<float>(
+    const uint8_t*, const uint8_t*, size_t, uint32_t, uint8_t, const int*, int, float*);
+template DosageRange GenotypeParser::compute_dosages_v12_phased<double>(
+    const uint8_t*, const uint8_t*, size_t, uint32_t, uint8_t, const int*, int, double*);
 
 // Explicit template instantiation
 template uint16_t GenotypeParser::read_le<uint16_t>(const uint8_t*);

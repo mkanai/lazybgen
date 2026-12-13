@@ -191,7 +191,7 @@ def test_impute_mean_in_place_matches_reference(dtype):
     info = pd.DataFrame({"rsid": [f"v{i}" for i in range(a.shape[1])], "pos": list(range(a.shape[1]))})
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        out, _, _ = _impute_nan_with_mean(a, info, [f"s{i}" for i in range(a.shape[0])])
+        out, _, _ = _impute_nan_with_mean(a, info, [f"s{i}" for i in range(a.shape[0])], np.isnan(a))
 
     assert out is a, "imputation must be in place (same array object)"
     assert out.dtype == dtype
@@ -498,16 +498,27 @@ def test_dosage_stats_cover_sample_filtered_decode():
     assert hi == pytest.approx(np.nanmax(dosages))
 
 
-def test_dosage_stats_absent_for_the_serial_path():
-    """The per-variant serial loop gathers no stats, so none are reported.
-
-    load_bgen must fall back to scanning the matrix in that case, so reporting
-    None (rather than a stale answer from an earlier load) is what makes the
-    fallback safe.
-    """
+def test_dosage_stats_reported_by_the_serial_path():
+    """The per-variant serial loop gathers the summary as it decodes, so
+    load_bgen does not rescan the matrix after a num_threads=1 load."""
     path = str(DATA_DIR / MISSING_FIXTURES["16bit"])
     with BgenReader(path, num_threads=1) as reader:
-        reader.load_variants(dtype=np.float64)
+        dosages, _ = reader.load_variants(dtype=np.float64)
+        stats = reader.last_dosage_stats
+
+    assert stats is not None
+    lo, hi, has_nan = stats
+    assert has_nan is True
+    assert lo == np.nanmin(dosages)
+    assert hi == np.nanmax(dosages)
+
+
+def test_dosage_stats_absent_for_other_dtypes():
+    """A dtype other than float32/float64 holds a rounded copy of the decode,
+    so no summary is reported and load_bgen scans what was returned."""
+    path = str(DATA_DIR / MISSING_FIXTURES["16bit"])
+    with BgenReader(path, num_threads=1) as reader:
+        reader.load_variants(dtype=np.float16)
         assert reader.last_dosage_stats is None
 
 
@@ -518,5 +529,5 @@ def test_dosage_stats_are_reset_between_loads():
         reader.load_variants(dtype=np.float64)
         assert reader.last_dosage_stats is not None
         reader.set_decompressor_type("sequential", 1)
-        reader.load_variants(dtype=np.float64)
+        reader.load_variants(dtype=np.float16)
         assert reader.last_dosage_stats is None

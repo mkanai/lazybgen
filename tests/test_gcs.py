@@ -340,14 +340,21 @@ def _counting_obstore_ranges():
     per request to hook. What can be counted is the request list the reader hands
     it, which is what the over-fetch guards are about: the transport issues at
     most one request per range it is given (adjacent ranges may be merged, never
-    split). Both entry points count, since the sequential handle serves the
-    header parse and cat_ranges serves the genotype reads.
+    split). Every entry point counts: the sequential handle serves the header
+    parse, and range_stream (or cat_ranges, for a batched read) the genotype
+    reads.
     """
-    from lazybgen.obstore_backend import ObstoreFile, ObstoreFileSystem
+    from lazybgen.obstore_backend import ObstoreFile, ObstoreFileSystem, _RangeStream
 
     calls = {"n": 0, "bytes": 0}
     orig_cat_ranges = ObstoreFileSystem.cat_ranges
     orig_read = ObstoreFile.read
+    orig_submit = _RangeStream.submit
+
+    def counting_submit(self, ident, start, end):
+        calls["n"] += 1
+        calls["bytes"] += int(end) - int(start)
+        return orig_submit(self, ident, start, end)
 
     def counting_cat_ranges(self, paths, starts, ends):
         calls["n"] += len(paths)
@@ -367,11 +374,13 @@ def _counting_obstore_ranges():
 
     ObstoreFileSystem.cat_ranges = counting_cat_ranges
     ObstoreFile.read = counting_read
+    _RangeStream.submit = counting_submit
     try:
         yield calls
     finally:
         ObstoreFileSystem.cat_ranges = orig_cat_ranges
         ObstoreFile.read = orig_read
+        _RangeStream.submit = orig_submit
 
 
 @pytest.mark.integration

@@ -20,6 +20,8 @@ namespace bgen {
  * - Fallback to scalar code when SIMD not available
  */
 
+struct DosageRange;  // genotype_parser.h
+
 // Check if this sample's dosage computation can use SIMD
 bool can_use_simd_dosage();
 
@@ -35,12 +37,14 @@ namespace simd {
  *
  * @param prob_data Pointer to probability data
  * @param output Output dosages array
- * @param sample_indices Array of sample indices to process
+ * @param sample_indices Array of sample indices to process, each in
+ *        [0, n_samples): not checked here (see GenotypeParser::compute_dosages_filtered)
  * @param n_indices Number of indices
  * @param bits_per_prob Bits per probability (8, 16, or 32)
  * @param missing_mask Bit mask for missing samples (can be nullptr)
+ * @return Range and missing-call flag of the values written
  */
-void compute_dosages_filtered_simd(const uint8_t* prob_data, float* output,
+DosageRange compute_dosages_filtered_simd(const uint8_t* prob_data, float* output,
                                    const int* sample_indices, size_t n_indices,
                                    uint8_t bits_per_prob, const uint8_t* missing_mask = nullptr);
 

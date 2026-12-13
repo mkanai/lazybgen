@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 
@@ -55,6 +56,8 @@ FsspecFileReader::FsspecFileReader(const std::string& filename, PyObject* storag
       file_obj_(nullptr),
       storage_options_(storage_options),
       has_cat_ranges_(false),
+      has_range_stream_(false),
+      pending_interrupt_(nullptr),
       filename_(filename),
       transport_(transport.empty() ? std::string("fsspec") : transport),
       file_size_(0),
@@ -93,6 +96,7 @@ FsspecFileReader::~FsspecFileReader() {
     Py_XDECREF(file_obj_);
     Py_XDECREF(fs_);
     Py_XDECREF(fs_module_);
+    Py_XDECREF(pending_interrupt_);
     // storage_options_ is borrowed; do NOT decref.
 }
 
@@ -193,6 +197,9 @@ void FsspecFileReader::open_file() {
     // Batched range reads go through fs.cat_ranges, which older fsspec releases
     // do not have. Probe once here so read_many can fall back silently.
     has_cat_ranges_ = PyObject_HasAttrString(fs_, "cat_ranges") == 1;
+    // Only lazybgen's obstore adapter streams ranges; fsspec filesystems keep
+    // the batched read_many path.
+    has_range_stream_ = PyObject_HasAttrString(fs_, "range_stream") == 1;
 
     // Open the file handle (uses block_size_ for the fsspec readahead block).
     open_file_handle();
@@ -435,6 +442,80 @@ void FsspecFileReader::read_many(const uint64_t* offsets, const size_t* sizes,
     }
 }
 
+size_t FsspecFileReader::read_exact(uint8_t* buffer, size_t size) {
+    if (!is_open_) {
+        throw std::runtime_error("FsspecFileReader: file is not open");
+    }
+    size_t total = read_from_buffer(buffer, size);
+    current_pos_ += total;
+    if (total == size || current_pos_ >= file_size_) {
+        return total;
+    }
+    if (!has_cat_ranges_) {
+        // No exact-range API: the buffered path, as read() would take.
+        return total + read(buffer + total, size - total);
+    }
+    // The handle read ahead block_size_ bytes past the buffer's last refill
+    // (ObstoreFile and fsspec's readahead cache both fetch [start, start + n +
+    // block)), so the bytes just past the buffer are most likely already held
+    // there: take those through the handle, which serves them without a
+    // request when they are, and costs one ordinary read when they are not.
+    // A handle may return fewer bytes than asked without being at the end;
+    // what it did not return is fetched below like the rest.
+    const uint64_t buffer_end = buffer_start_ + buffer_valid_;
+    if (buffer_valid_ > 0 && current_pos_ == buffer_end) {
+        const uint64_t held_end = std::min<uint64_t>(buffer_end + block_size_, file_size_);
+        const size_t from_handle =
+            static_cast<size_t>(std::min<uint64_t>(held_end - current_pos_, size - total));
+        if (from_handle > 0) {
+            const size_t got = read_internal(current_pos_, buffer + total, from_handle);
+            total += got;
+            current_pos_ += got;
+        }
+    }
+    constexpr size_t kMaxExactRequest = 8u * 1024u * 1024u;
+    if (transport_ != "obstore") {
+        // fsspec: through the open handle, in capped pieces. Its reads are
+        // tied to the object it opened (s3fs pins the version of a
+        // version-aware handle), which a separate ranged GET on the URL is
+        // not: a key replaced between the header and this read would mix two
+        // objects' IDs. Each piece is one read of the handle (one request,
+        // plus its readahead), not one per 1 MiB buffer refill.
+        while (total < size && current_pos_ < file_size_) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(
+                {static_cast<uint64_t>(size - total), static_cast<uint64_t>(kMaxExactRequest),
+                 file_size_ - current_pos_}));
+            const size_t got = read_internal(current_pos_, buffer + total, want);
+            total += got;
+            current_pos_ += got;
+            if (got == 0) {
+                break;  // short: the caller checks the count
+            }
+        }
+        return total;
+    }
+    // obstore: the rest as exact ranges, one request each: capped so that
+    // one stays short on a slow link, and issued one at a time because
+    // obstore merges touching ranges of one call into a single request,
+    // which would undo the cap. Its handle reads are unpinned GETs on the
+    // URL too, so nothing is lost by not using it. This runs once per open.
+    while (total < size && current_pos_ < file_size_) {
+        uint64_t offset = current_pos_;
+        size_t want = static_cast<size_t>(std::min<uint64_t>(
+            {static_cast<uint64_t>(size - total), static_cast<uint64_t>(kMaxExactRequest),
+             file_size_ - current_pos_}));
+        uint8_t* dest = buffer + total;
+        size_t got = 0;
+        fetch_ranges(&offset, &want, &dest, &got, 1);
+        total += got;
+        current_pos_ += got;
+        if (got < want) {
+            break;  // short: the caller checks the count
+        }
+    }
+    return total;
+}
+
 void FsspecFileReader::fetch_ranges(const uint64_t* offsets, const size_t* sizes,
                                     uint8_t* const* buffers, size_t* out_read, size_t count) {
     RetryWrapper<size_t>::execute_with_retry(
@@ -538,6 +619,222 @@ void FsspecFileReader::fetch_ranges(const uint64_t* offsets, const size_t* sizes
             return count;
         },
         "cat_ranges");
+}
+
+namespace {
+// A RangeStream over the Python object fs.range_stream(url) returns (see
+// lazybgen.obstore_backend). Each completion holds the transport's buffer
+// object and a view of it, so the bytes are read where they landed, with no
+// copy. Every method takes the GIL itself.
+class PyRangeStream : public RangeStream {
+   public:
+    PyRangeStream(FsspecFileReader* owner, PyObject* stream, const Limits& limits)
+        : owner_(owner), stream_(stream), limits_(limits) {}
+
+    ~PyRangeStream() override {
+        GilGuard gil;
+        if (outstanding_ > 0) {
+            // Abandoned mid-stream: forget what is still in flight. No Python
+            // runs when nothing is, so a signal that arrived during the decode
+            // is raised by the caller's next bytecode rather than inside
+            // close() here. An interrupt close() does raise is set aside for
+            // the caller (a destructor must not throw); other errors are moot.
+            PyObject* r = PyObject_CallMethod(stream_, "close", nullptr);
+            Py_XDECREF(r);
+            if (PyErr_Occurred()) {
+                // An interrupt may have cut close() short: keep it, and close
+                // once more (close() is idempotent) so nothing stays in flight.
+                const bool interrupted = owner_->set_aside_interrupt();
+                PyErr_Clear();
+                if (interrupted) {
+                    r = PyObject_CallMethod(stream_, "close", nullptr);
+                    Py_XDECREF(r);
+                    PyErr_Clear();
+                }
+            }
+        }
+        Py_DECREF(stream_);
+    }
+
+    void submit(size_t id, uint64_t offset, size_t size) override {
+        GilGuard gil;
+        PyObject* r = PyObject_CallMethod(stream_, "submit", "nKK", static_cast<Py_ssize_t>(id),
+                                          static_cast<unsigned long long>(offset),
+                                          static_cast<unsigned long long>(offset + size));
+        if (!r) {
+            owner_->raise_stream_error("range_stream submit");
+        }
+        Py_DECREF(r);
+        ++outstanding_;
+    }
+
+    void wait(std::vector<RangeCompletion>& out, double timeout_s) override {
+        GilGuard gil;
+        PyObject* result = PyObject_CallMethod(stream_, "wait", "d", timeout_s);
+        if (!result) {
+            owner_->raise_stream_error("range_stream wait");
+        }
+        PyObject* seq = PySequence_Fast(result, "range_stream wait did not return a sequence");
+        Py_DECREF(result);
+        if (!seq) {
+            owner_->raise_stream_error("range_stream wait");
+        }
+        const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+        std::vector<RangeCompletion> got;
+        try {
+            // Room for everything first, so nothing below allocates once a
+            // view is held.
+            got.reserve(static_cast<size_t>(n));
+            out.reserve(out.size() + static_cast<size_t>(n));
+        } catch (...) {
+            Py_DECREF(seq);
+            throw;
+        }
+        for (Py_ssize_t k = 0; k < n; ++k) {
+            PyObject* item = PySequence_Fast_GET_ITEM(seq, k);  // borrowed
+            PyObject* id = nullptr;
+            PyObject* buffer = nullptr;
+            double seconds = 0.0;
+            if (!PyArg_ParseTuple(item, "OOd", &id, &buffer, &seconds)) {
+                release_all(got);
+                Py_DECREF(seq);
+                owner_->raise_stream_error("range_stream wait result");
+            }
+            const size_t ident = PyLong_AsSize_t(id);
+            if (ident == static_cast<size_t>(-1) && PyErr_Occurred()) {
+                release_all(got);
+                Py_DECREF(seq);
+                owner_->raise_stream_error("range_stream wait result");
+            }
+            Held* held = new (std::nothrow) Held();
+            if (!held) {
+                release_all(got);
+                Py_DECREF(seq);
+                throw std::bad_alloc();
+            }
+            if (PyObject_GetBuffer(buffer, &held->view, PyBUF_SIMPLE) < 0) {
+                delete held;
+                release_all(got);
+                Py_DECREF(seq);
+                owner_->raise_stream_error("range_stream result buffer");
+            }
+            got.push_back(RangeCompletion{ident, static_cast<const uint8_t*>(held->view.buf),
+                                          static_cast<size_t>(held->view.len), seconds, held});
+        }
+        Py_DECREF(seq);
+        out.insert(out.end(), got.begin(), got.end());  // reserved: no throw
+        outstanding_ -= got.size();
+    }
+
+    void release(void* handle) override {
+        if (!handle) {
+            return;
+        }
+        GilGuard gil;
+        Held* held = static_cast<Held*>(handle);
+        PyBuffer_Release(&held->view);
+        delete held;
+    }
+
+    void unlocked(const std::function<void()>& fn) override {
+        if (!PyGILState_Check()) {
+            fn();
+            return;
+        }
+        PyThreadState* state = PyEval_SaveThread();
+        try {
+            fn();
+        } catch (...) {
+            PyEval_RestoreThread(state);
+            throw;
+        }
+        PyEval_RestoreThread(state);
+    }
+
+    Limits limits() const override {
+        return limits_;
+    }
+
+   private:
+    // The view keeps its exporter alive (view.obj holds a reference).
+    struct Held {
+        Py_buffer view;
+    };
+
+    void release_all(std::vector<RangeCompletion>& got) {
+        for (RangeCompletion& c : got) {
+            Held* held = static_cast<Held*>(c.handle);
+            PyBuffer_Release(&held->view);
+            delete held;
+        }
+        got.clear();
+    }
+
+    FsspecFileReader* owner_;
+    PyObject* stream_;  // owned
+    Limits limits_;
+    size_t outstanding_ = 0;  // submitted, not yet handed out by wait()
+};
+}  // namespace
+
+std::unique_ptr<RangeStream> FsspecFileReader::open_range_stream() {
+    if (!is_open_) {
+        throw std::runtime_error("FsspecFileReader: file is not open");
+    }
+    if (!has_range_stream_) {
+        return nullptr;
+    }
+    GilGuard gil;
+    PyObject* stream = PyObject_CallMethod(fs_, "range_stream", "s", filename_.c_str());
+    if (!stream) {
+        raise_stream_error("range_stream");
+    }
+    PyObject* limits = PyObject_GetAttrString(stream, "limits");
+    unsigned long long v[5] = {0, 0, 0, 0, 0};
+    const bool parsed =
+        limits && PyArg_ParseTuple(limits, "KKKKK", &v[0], &v[1], &v[2], &v[3], &v[4]);
+    Py_XDECREF(limits);
+    if (!parsed) {
+        Py_DECREF(stream);
+        raise_stream_error("range_stream limits");
+    }
+    RangeStream::Limits l{static_cast<size_t>(v[0]), static_cast<size_t>(v[1]),
+                          static_cast<size_t>(v[2]), static_cast<size_t>(v[3]),
+                          static_cast<size_t>(v[4])};
+    return std::unique_ptr<RangeStream>(new PyRangeStream(this, stream, l));
+}
+
+void* FsspecFileReader::take_pending_interrupt() {
+    PyObject* exc = pending_interrupt_;
+    pending_interrupt_ = nullptr;
+    return exc;
+}
+
+bool FsspecFileReader::set_aside_interrupt() {
+    if (!PyErr_Occurred() || PyErr_ExceptionMatches(PyExc_Exception)) {
+        return false;
+    }
+    PyObject *type, *value, *traceback;
+    PyErr_Fetch(&type, &value, &traceback);
+    PyErr_NormalizeException(&type, &value, &traceback);
+    if (value && traceback) {
+        PyException_SetTraceback(value, traceback);
+    }
+    Py_XDECREF(type);
+    Py_XDECREF(traceback);
+    if (pending_interrupt_) {
+        Py_XDECREF(value);  // the first interrupt is the one raised
+    } else {
+        pending_interrupt_ = value;
+    }
+    return true;
+}
+
+void FsspecFileReader::raise_stream_error(const std::string& operation) {
+    if (set_aside_interrupt()) {
+        throw std::runtime_error("interrupted in " + operation);
+    }
+    raise_python_error(operation);
 }
 
 void FsspecFileReader::seek(uint64_t offset) {

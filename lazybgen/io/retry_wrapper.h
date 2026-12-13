@@ -69,6 +69,13 @@ class RetryWrapper {
      * Check if an error is retryable (network-related)
      */
     static bool is_retryable_error(const std::string& error) {
+        // A failed certificate check will fail again: not retried, although
+        // its message names SSL.
+        if (error.find("certificate verify failed") != std::string::npos ||
+            error.find("CERTIFICATE_VERIFY_FAILED") != std::string::npos ||
+            error.find("InvalidCertificate") != std::string::npos) {
+            return false;
+        }
         // Common retryable error patterns
         const char* retryable_patterns[] = {"timeout",
                                             "Timeout",
@@ -84,7 +91,6 @@ class RetryWrapper {
                                             "socket",
                                             "SSL",
                                             "TLS",
-                                            "certificate verify failed",
                                             "DEADLINE_EXCEEDED",
                                             "UNAVAILABLE"};
 

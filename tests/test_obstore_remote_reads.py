@@ -41,8 +41,10 @@ def _make_stand_in_obstore(payload: bytes, calls: list):
     store_module.S3Store = _StandInStore
     module.store = store_module
 
+    etag = '"stand-in-etag"'
+
     def head(_store, path):
-        return {"path": path, "size": len(payload)}
+        return {"path": path, "size": len(payload), "e_tag": etag}
 
     def get_ranges(_store, _path, *, starts, ends=None, lengths=None, coalesce=0):
         if ends is None:
@@ -55,8 +57,28 @@ def _make_stand_in_obstore(payload: bytes, calls: list):
     def get_range(_store, _path, *, start, end=None, length=None):
         if end is None:
             end = start + length
+        calls.append([(start, end)])
         return memoryview(payload[start:end])
 
+    class _GetResult:
+        def __init__(self, data):
+            self._data = data
+
+        def bytes(self):
+            return memoryview(self._data)
+
+        def stream(self):
+            yield self._data
+
+    def get(_store, path, *, options=None):
+        options = options or {}
+        if options.get("if_match") not in (None, etag):
+            raise RuntimeError("PreconditionError: the object changed")
+        start, end = options.get("range", (0, len(payload)))
+        calls.append([(start, end)])
+        return _GetResult(payload[start:end])
+
+    module.get = get
     module.head = head
     module.get_ranges = get_ranges
     module.get_range = get_range
@@ -147,6 +169,7 @@ def test_a_failed_range_is_reported_not_decoded(stand_in_obstore, monkeypatch):
 
     reader = _open_remote()
     monkeypatch.setattr(obstore, "get_ranges", boom)
+    monkeypatch.setattr(obstore, "get_range", boom)
     with pytest.raises(Exception, match="range unavailable"):
         reader.load_variants(dtype=np.float64)
     reader.close()
@@ -157,12 +180,17 @@ def test_a_truncated_range_is_reported(stand_in_obstore, monkeypatch):
     import obstore
 
     original = obstore.get_ranges
+    original_one = obstore.get_range
 
     def truncating(*args, **kwargs):
         return [chunk[:-1] for chunk in original(*args, **kwargs)]
 
+    def truncating_one(*args, **kwargs):
+        return original_one(*args, **kwargs)[:-1]
+
     reader = _open_remote()
     monkeypatch.setattr(obstore, "get_ranges", truncating)
+    monkeypatch.setattr(obstore, "get_range", truncating_one)
     with pytest.raises(Exception):
         reader.load_variants(dtype=np.float64)
     reader.close()

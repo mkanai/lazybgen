@@ -51,6 +51,7 @@ class FsspecFileReader : public FileReader {
 
     // FileReader interface implementation
     size_t read(uint8_t* buffer, size_t size) override;
+    size_t read_exact(uint8_t* buffer, size_t size) override;
     size_t read_at(uint64_t offset, uint8_t* buffer, size_t size) override;
     void read_many(const uint64_t* offsets, const size_t* sizes, uint8_t* const* buffers,
                    size_t* out_read, size_t count) override;
@@ -63,6 +64,21 @@ class FsspecFileReader : public FileReader {
     const std::string& filename() const override {
         return filename_;
     }
+    std::unique_ptr<RangeStream> open_range_stream() override;
+    bool has_range_stream() const override {
+        return has_range_stream_;
+    }
+    void* take_pending_interrupt() override;
+
+    // Throw for a failed Python call. An interrupt (an exception that is not
+    // an Exception: KeyboardInterrupt, SystemExit) is set aside first, for
+    // take_pending_interrupt. The GIL must be held.
+    [[noreturn]] void raise_stream_error(const std::string& operation);
+
+    // Move a pending interrupt (an exception that is not an Exception) from
+    // the Python error indicator to take_pending_interrupt; true if there was
+    // one. The GIL must be held.
+    bool set_aside_interrupt();
 
    private:
     // Initialize Python and import required modules
@@ -94,6 +110,8 @@ class FsspecFileReader : public FileReader {
     PyObject* file_obj_;         // file handle from fs.open()
     PyObject* storage_options_;  // borrowed; kwargs for the FileSystem ctor (may be NULL)
     bool has_cat_ranges_;        // filesystem exposes the batched range API
+    bool has_range_stream_;      // filesystem exposes range_stream (the obstore adapter)
+    PyObject* pending_interrupt_;  // owned; see take_pending_interrupt
 
     // File information
     std::string filename_;
@@ -111,7 +129,7 @@ class FsspecFileReader : public FileReader {
 
     // Error handling. Raises a std::runtime_error describing the pending Python
     // exception (if any) for ``operation``. The GIL must be held by the caller.
-    void raise_python_error(const std::string& operation);
+    [[noreturn]] void raise_python_error(const std::string& operation);
 
     // Disable copy operations
     FsspecFileReader(const FsspecFileReader&) = delete;

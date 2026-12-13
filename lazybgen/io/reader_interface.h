@@ -3,11 +3,67 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace lazybgen {
 namespace io {
 namespace bgen {
+
+/**
+ * One finished range of a RangeStream. data stays valid until the stream's
+ * release(handle) is called; the bytes may be read from any thread.
+ */
+struct RangeCompletion {
+    size_t id;            // the id the range was submitted with
+    const uint8_t* data;  // the bytes fetched (short past the end of the file)
+    size_t size;
+    double seconds;       // how long the request took once it started
+    void* handle;         // pass to release()
+};
+
+/**
+ * Byte ranges of one file in flight at once, handed back as each finishes, in
+ * whatever order they finish. A remote reader offers one so a caller can keep
+ * a window of requests going across a whole selection and use each range as
+ * soon as it arrives, without copying it.
+ *
+ * Every method is called from the thread that opened the stream. Destroying
+ * the stream abandons what is still in flight; completions already handed out
+ * must have been released first.
+ */
+class RangeStream {
+   public:
+    virtual ~RangeStream() = default;
+
+    /** Put [offset, offset + size) in flight under the caller's id. */
+    virtual void submit(size_t id, uint64_t offset, size_t size) = 0;
+
+    /**
+     * Wait up to timeout_s seconds for a range to finish, then append it and
+     * any others already finished to out. Returns with nothing appended on a
+     * timeout. Throws a request's error.
+     */
+    virtual void wait(std::vector<RangeCompletion>& out, double timeout_s) = 0;
+
+    /** Free a completion's bytes. */
+    virtual void release(void* handle) = 0;
+
+    /** Run fn with any interpreter lock this stream needs released. */
+    virtual void unlocked(const std::function<void()>& fn) { fn(); }
+
+    /** Largest request this stream wants, and the bounds on what is in flight. */
+    struct Limits {
+        size_t max_request_bytes;   // ranges closer than kMaxMergeGap merge up to this
+        size_t max_requests;        // requests in flight
+        size_t initial_window;      // bytes in flight at the start
+        size_t max_window;          // bytes in flight at most
+        size_t max_held;            // bytes in flight plus fetched but not yet decoded
+    };
+    virtual Limits limits() const = 0;
+};
 
 /**
  * FileReader - Abstract interface for file reading operations
@@ -139,6 +195,38 @@ class FileReader {
         // Default implementation is a no-op
         (void)block_size;
     }
+
+    /**
+     * Read size bytes from the current position for a one-time large block
+     * (the embedded sample-ID block at open), advancing the position as read()
+     * does. A remote reader serves what it already holds and fetches the rest
+     * as exact byte ranges instead of refilling its sequential buffer piece by
+     * piece, which costs one round trip per buffer and fetches readahead past
+     * the block. The default is read().
+     *
+     * @return Number of bytes read (less than size only at end of file)
+     */
+    virtual size_t read_exact(uint8_t* buffer, size_t size) {
+        return read(buffer, size);
+    }
+
+    /**
+     * A stream for fetching many ranges of this file concurrently, or null
+     * when the reader has none (a local file, or a remote transport without
+     * one); the caller then uses read_many.
+     */
+    virtual std::unique_ptr<RangeStream> open_range_stream() { return nullptr; }
+
+    /** Whether open_range_stream() returns a stream. */
+    virtual bool has_range_stream() const { return false; }
+
+    /**
+     * An interrupt (KeyboardInterrupt, SystemExit) that ended the last
+     * operation and was set aside so it can be raised as itself rather than
+     * as the RuntimeError the native error became, as a new reference; null
+     * if there is none. Taking it clears it.
+     */
+    virtual void* take_pending_interrupt() { return nullptr; }
 };
 
 }  // namespace bgen

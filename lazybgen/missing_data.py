@@ -34,7 +34,12 @@ def validate_nan_action(action: str) -> None:
 
 
 def handle_nan_values(
-    dosages: np.ndarray, variant_info: pd.DataFrame, sample_ids: List[str], action: str = "error"
+    dosages: np.ndarray,
+    variant_info: pd.DataFrame,
+    sample_ids: List[str],
+    action: str = "error",
+    *,
+    _has_nan: bool = False,
 ) -> Tuple[np.ndarray, pd.DataFrame, List[str]]:
     """
     Handle NaN values in genotype matrix based on specified action.
@@ -58,21 +63,25 @@ def handle_nan_values(
     # Validate up front so a bogus action is rejected even when no NaNs are present.
     validate_nan_action(action)
 
-    if not np.any(np.isnan(dosages)):
+    # One mask for the whole call; every action needs it. load_bgen already
+    # knows the matrix has NaNs (from the decode's stats) and says so with
+    # _has_nan, which skips the scan of the mask.
+    nan_mask = np.isnan(dosages)
+    if not _has_nan and not nan_mask.any():
         return dosages, variant_info, sample_ids
 
     if action == "error":
-        _report_nan_error(dosages, variant_info, sample_ids)
+        _report_nan_error(dosages, variant_info, sample_ids, nan_mask)
     elif action == "mean":
-        return _impute_nan_with_mean(dosages, variant_info, sample_ids)
+        return _impute_nan_with_mean(dosages, variant_info, sample_ids, nan_mask)
     elif action == "omit":
-        return _omit_nan_samples(dosages, variant_info, sample_ids)
+        return _omit_nan_samples(dosages, variant_info, sample_ids, nan_mask)
     else:  # "warn" (validate_nan_action guarantees one of the four actions)
-        return _warn_about_nan(dosages, variant_info, sample_ids)
+        return _warn_about_nan(dosages, variant_info, sample_ids, nan_mask)
 
 
 def _impute_nan_with_mean(
-    dosages: np.ndarray, variant_info: pd.DataFrame, sample_ids: List[str]
+    dosages: np.ndarray, variant_info: pd.DataFrame, sample_ids: List[str], nan_mask: np.ndarray
 ) -> Tuple[np.ndarray, pd.DataFrame, List[str]]:
     """
     Impute NaN values with variant-wise mean, in place.
@@ -104,13 +113,12 @@ def _impute_nan_with_mean(
     tuple
         (imputed_dosages, variant_info, sample_ids)
     """
-    nan_mask = np.isnan(dosages)
     n_nan_total = np.sum(nan_mask)
     valid_counts = dosages.shape[0] - np.sum(nan_mask, axis=0)
     n_variants_with_nan = np.count_nonzero(valid_counts < dosages.shape[0])
 
     logger.warning(
-        f"Found {n_nan_total} NaN values across {n_variants_with_nan} variants. " f"Imputing with variant-wise mean."
+        f"Found {n_nan_total} NaN values across {n_variants_with_nan} variants. Imputing with variant-wise mean."
     )
 
     # Per-variant (column) mean of the finite values, without copying the matrix:
@@ -140,7 +148,7 @@ def _impute_nan_with_mean(
 
 
 def _omit_nan_samples(
-    dosages: np.ndarray, variant_info: pd.DataFrame, sample_ids: List[str]
+    dosages: np.ndarray, variant_info: pd.DataFrame, sample_ids: List[str], nan_mask: np.ndarray
 ) -> Tuple[np.ndarray, pd.DataFrame, List[str]]:
     """
     Omit samples with any NaN values.
@@ -160,7 +168,6 @@ def _omit_nan_samples(
         (filtered_dosages, variant_info, filtered_sample_ids)
     """
     # Find samples with any NaN values
-    nan_mask = np.isnan(dosages)
     samples_with_nan = np.any(nan_mask, axis=1)
     n_samples_with_nan = np.sum(samples_with_nan)
 
@@ -175,28 +182,27 @@ def _omit_nan_samples(
     if n_samples_with_nan <= 5:
         logger.warning(f"Removed samples: {', '.join(removed_sample_ids)}")
     else:
-        logger.warning(
-            f"First 5 removed samples: {', '.join(removed_sample_ids)} " f"(and {n_samples_with_nan - 5} more)"
-        )
+        logger.warning(f"First 5 removed samples: {', '.join(removed_sample_ids)} (and {n_samples_with_nan - 5} more)")
 
     # Keep only samples without NaN
     keep_mask = ~samples_with_nan
     filtered_dosages = dosages[keep_mask, :]
     filtered_sample_ids = [sid for i, sid in enumerate(sample_ids) if keep_mask[i]]
 
-    # Also check if any variants now have all missing values
-    all_nan_variants = np.all(np.isnan(filtered_dosages), axis=0)
-    if np.any(all_nan_variants):
-        n_all_nan = np.sum(all_nan_variants)
+    # Every sample left has no NaN, so a variant has no valid data only when
+    # no sample is left at all.
+    if filtered_dosages.shape[0] == 0 and dosages.shape[1] > 0:
         logger.warning(
-            f"After removing samples, {n_all_nan} variants have no valid data. "
+            f"After removing samples, {dosages.shape[1]} variants have no valid data. "
             f"Consider using 'mean' imputation instead."
         )
 
     return filtered_dosages, variant_info, filtered_sample_ids
 
 
-def _report_nan_error(dosages: np.ndarray, variant_info: pd.DataFrame, sample_ids: List[str]) -> NoReturn:
+def _report_nan_error(
+    dosages: np.ndarray, variant_info: pd.DataFrame, sample_ids: List[str], nan_mask: np.ndarray
+) -> NoReturn:
     """
     Report detailed error message for NaN values in genotype matrix.
 
@@ -214,7 +220,6 @@ def _report_nan_error(dosages: np.ndarray, variant_info: pd.DataFrame, sample_id
     ValueError
         Always raises with detailed NaN information
     """
-    nan_mask = np.isnan(dosages)
 
     # Count samples and variants with NaN
     samples_with_nan = np.any(nan_mask, axis=1)
@@ -239,7 +244,7 @@ def _report_nan_error(dosages: np.ndarray, variant_info: pd.DataFrame, sample_id
             variant_rsid = variant_info.iloc[variant_idx]["rsid"]
             variant_pos = variant_info.iloc[variant_idx]["pos"]
             error_msg += (
-                f"  {i+1}. Sample '{sample_id}' (index {sample_idx}), "
+                f"  {i + 1}. Sample '{sample_id}' (index {sample_idx}), "
                 f"Variant '{variant_rsid}' at position {variant_pos} (index {variant_idx})\n"
             )
 
@@ -249,7 +254,7 @@ def _report_nan_error(dosages: np.ndarray, variant_info: pd.DataFrame, sample_id
 
 
 def _warn_about_nan(
-    dosages: np.ndarray, variant_info: pd.DataFrame, sample_ids: List[str]
+    dosages: np.ndarray, variant_info: pd.DataFrame, sample_ids: List[str], nan_mask: np.ndarray
 ) -> Tuple[np.ndarray, pd.DataFrame, List[str]]:
     """
     Warn about NaN values but return data unchanged.
@@ -268,7 +273,6 @@ def _warn_about_nan(
     Tuple[np.ndarray, pd.DataFrame, List[str]]
         Original data unchanged
     """
-    nan_mask = np.isnan(dosages)
 
     # Count samples and variants with NaN
     samples_with_nan = np.any(nan_mask, axis=1)
@@ -293,7 +297,7 @@ def _warn_about_nan(
             variant_rsid = variant_info.iloc[variant_idx]["rsid"]
             variant_pos = variant_info.iloc[variant_idx]["pos"]
             warning_msg += (
-                f"  {i+1}. Sample '{sample_id}' (index {sample_idx}), "
+                f"  {i + 1}. Sample '{sample_id}' (index {sample_idx}), "
                 f"Variant '{variant_rsid}' at position {variant_pos} (index {variant_idx})\n"
             )
 

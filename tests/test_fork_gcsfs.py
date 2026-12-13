@@ -104,6 +104,9 @@ def test_forked_child_downloads_a_bgi_with_the_core_class(tmp_path):
             def __init__(self, **kwargs):
                 pass
 
+            def info(self, rpath):
+                return {"size": 1}
+
             def get(self, rpath, lpath):
                 calls.append(rpath)
                 raise OSError("stop after recording")

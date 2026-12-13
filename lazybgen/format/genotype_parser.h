@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -75,31 +76,6 @@ inline float decode_dosage_v11(uint16_t prob_aa, uint16_t prob_ab, uint16_t prob
     return static_cast<float>(static_cast<uint32_t>(prob_ab) + 2u * prob_bb) * kV11Scale;
 }
 
-// Structure to hold genotype data
-struct GenotypeData {
-    uint32_t n_samples;
-    uint16_t n_alleles;
-    bool phased;
-    std::vector<uint8_t> ploidy;       // Ploidy for each sample
-    std::vector<float> probabilities;  // Genotype probabilities
-    std::vector<bool> missing;         // Missing data flags
-    uint8_t min_ploidy;
-    uint8_t max_ploidy;
-    bool constant_ploidy;
-
-    GenotypeData()
-        : n_samples(0),
-          n_alleles(0),
-          phased(false),
-          min_ploidy(0),
-          max_ploidy(0),
-          constant_ploidy(true) {}
-
-    // Calculate dosages for specific samples only
-    void extract_dosages_filtered(const int* sample_indices, int n_indices, float* output) const;
-};
-
-// Genotype parser class
 // Range and missing-call summary of one decoded column, filled by the decode
 // kernels that can produce it in the same pass (valid = true). When valid is
 // false the caller computes it from the column instead.
@@ -110,35 +86,40 @@ struct ColumnStats {
     bool valid = false;
 };
 
+// Running range and missing-call flag of the float dosages a kernel stores,
+// folded into its store loop so no caller has to read the column again. NaN
+// never moves the bounds; with no valid value they stay +inf / -inf.
+struct DosageRange {
+    float lo = std::numeric_limits<float>::infinity();
+    float hi = -std::numeric_limits<float>::infinity();
+    bool any_nan = false;
+
+    // A value known not to be NaN.
+    void valid(float v) {
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    // Any stored value.
+    void add(float v) {
+        if (v != v) {
+            any_nan = true;
+        } else {
+            valid(v);
+        }
+    }
+    void to(ColumnStats* stats) const {
+        if (stats) {
+            stats->min_value = static_cast<double>(lo);
+            stats->max_value = static_cast<double>(hi);
+            stats->has_nan = any_nan;
+            stats->valid = true;
+        }
+    }
+};
+
+// Genotype parser class
 class GenotypeParser {
    public:
-    /**
-     * Parse genotype data from buffer
-     * @param buffer Pointer to genotype data (may be compressed)
-     * @param size Size of buffer
-     * @param layout BGEN layout version
-     * @param compression Compression type
-     * @param n_samples Number of samples
-     * @param n_alleles Number of alleles
-     * @return Parsed genotype data
-     */
-    static std::unique_ptr<GenotypeData> parse(const uint8_t* buffer, size_t size,
-                                               LayoutType layout, CompressionType compression,
-                                               uint32_t n_samples, uint16_t n_alleles);
-
-    /**
-     * Parse genotype data from already decompressed buffer
-     * @param buffer Pointer to decompressed genotype data
-     * @param size Size of buffer
-     * @param layout BGEN layout version
-     * @param n_samples Number of samples
-     * @param n_alleles Number of alleles
-     * @return Parsed genotype data
-     */
-    static std::unique_ptr<GenotypeData> parse_decompressed(const uint8_t* buffer, size_t size,
-                                                           LayoutType layout, uint32_t n_samples,
-                                                           uint16_t n_alleles);
-
     /**
      * Compute dosages directly without full parsing (for efficiency)
      * @param buffer Pointer to genotype data
@@ -155,7 +136,8 @@ class GenotypeParser {
     // (~20% of a default float64 full load). Both produce byte-identical values
     // (the double output is the exact widening of the float result).
     // If stats is non-null, it is set valid when the decode also produced the
-    // column's range (unphased 8/16-bit v1.2), and left invalid otherwise.
+    // column's range (unphased 8/16-bit and phased v1.2), and left invalid
+    // otherwise.
     static void compute_dosages_direct(const uint8_t* buffer, size_t size, LayoutType layout,
                                      CompressionType compression, uint32_t n_samples,
                                      uint16_t n_alleles, float* output,
@@ -167,6 +149,13 @@ class GenotypeParser {
 
     /**
      * Compute dosages for specific samples only
+     *
+     * Precondition: every sample_indices[i] is in [0, n_samples). It is not
+     * checked here: the kernels index the probability and missingness arrays
+     * with it directly, so an out-of-range index reads out of bounds.
+     * BgenReader._validate_sample_indices checks the whole array once per
+     * load, before any decode; a new native caller must do the same.
+     *
      * @param buffer Pointer to genotype data
      * @param size Size of buffer
      * @param layout BGEN layout version
@@ -176,18 +165,15 @@ class GenotypeParser {
      * @param sample_indices Array of sample indices to extract
      * @param n_indices Number of indices
      * @param output Pre-allocated array for dosages (size: n_indices)
+     * @param stats If non-null, set (valid) to the range and missing-call flag
+     *        of the values written, gathered in the decode pass
      */
     static void compute_dosages_filtered(const uint8_t* buffer, size_t size, LayoutType layout,
                                        CompressionType compression, uint32_t n_samples,
                                        uint16_t n_alleles, const int* sample_indices, int n_indices,
-                                       float* output);
+                                       float* output, ColumnStats* stats = nullptr);
 
    private:
-    // Parse v1.1 format genotypes (generic path; v1.2/v1.3 use the dedicated
-    // compute_dosages_v12_direct/filtered fast paths)
-    static std::unique_ptr<GenotypeData> parse_v11(const uint8_t* buffer, size_t size,
-                                                  uint32_t n_samples);
-
     // Shared implementation behind the two compute_dosages_direct overloads.
     template <typename T>
     static void compute_dosages_direct_impl(const uint8_t* buffer, size_t size, LayoutType layout,
@@ -223,9 +209,10 @@ class GenotypeParser {
                                         ColumnStats* stats);
 
     // Optimized filtered dosage computation for v1.2
-    static void compute_dosages_v12_filtered(const uint8_t* buffer, size_t size, uint32_t n_samples,
-                                          uint16_t n_alleles, const int* sample_indices,
-                                          int n_indices, float* output);
+    static DosageRange compute_dosages_v12_filtered(const uint8_t* buffer, size_t size,
+                                                    uint32_t n_samples, uint16_t n_alleles,
+                                                    const int* sample_indices, int n_indices,
+                                                    float* output);
 
     // Dosage computation for phased biallelic diploid v1.2/v1.3 data. Phased data
     // stores one probability per haplotype (P of the first allele), so the
@@ -233,20 +220,21 @@ class GenotypeParser {
     // Handles any bits-per-probability in [1,32] via a general bit reader.
     // prob_bytes_available is the number of bytes left in the buffer at prob_ptr.
     // If sample_indices is null, all n_samples dosages are written to output;
-    // otherwise the n_indices requested samples are written (out-of-range -> NaN).
+    // otherwise the n_indices requested samples are written (each index must be
+    // in range; see compute_dosages_filtered). Returns the range of the values.
     template <typename T>
-    static void compute_dosages_v12_phased(const uint8_t* missing_ptr, const uint8_t* prob_ptr,
+    static DosageRange compute_dosages_v12_phased(const uint8_t* missing_ptr, const uint8_t* prob_ptr,
                                         size_t prob_bytes_available, uint32_t n_samples,
                                         uint8_t bits_per_prob, const int* sample_indices,
                                         int n_indices, T* output);
     // The phased body, compiled with and without AVX2/FMA like the direct one.
     template <typename T>
-    static void compute_dosages_v12_phased_body(const uint8_t* missing_ptr, const uint8_t* prob_ptr,
+    static DosageRange compute_dosages_v12_phased_body(const uint8_t* missing_ptr, const uint8_t* prob_ptr,
                                         size_t prob_bytes_available, uint32_t n_samples,
                                         uint8_t bits_per_prob, const int* sample_indices,
                                         int n_indices, T* output);
     template <typename T>
-    static void compute_dosages_v12_phased_avx2(const uint8_t* missing_ptr, const uint8_t* prob_ptr,
+    static DosageRange compute_dosages_v12_phased_avx2(const uint8_t* missing_ptr, const uint8_t* prob_ptr,
                                         size_t prob_bytes_available, uint32_t n_samples,
                                         uint8_t bits_per_prob, const int* sample_indices,
                                         int n_indices, T* output);

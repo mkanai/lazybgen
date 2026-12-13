@@ -10,6 +10,11 @@ namespace bgen {
 namespace decompress {
 
 /**
+ * CompressionType - Compression of a BGEN file's genotype blocks (header flag bits)
+ */
+enum class CompressionType : uint8_t { None = 0, Zlib = 1, Zstd = 2, Unknown = 255 };
+
+/**
  * CompressionResult - Result of compression/decompression operations
  */
 struct CompressionResult {
@@ -44,16 +49,6 @@ CompressionResult decompress_zlib(const uint8_t* compressed, size_t compressed_s
  */
 CompressionResult decompress_zstd(const uint8_t* compressed, size_t compressed_size,
                                   uint8_t* output, size_t output_size);
-
-/**
- * Initialize compression libraries
- *
- * This function initializes any required compression libraries.
- * It's called automatically but can be called explicitly for eager initialization.
- *
- * @return True if all libraries initialized successfully
- */
-bool initialize_compression_libraries();
 
 }  // namespace decompress
 }  // namespace bgen

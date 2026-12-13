@@ -32,31 +32,30 @@ struct VariantMetadata {
           variant_size(0) {}
 };
 
-// Variant parser class
+// Locates the genotype block of one variant record.
 class VariantParser {
    public:
     /**
-     * Parse variant metadata from buffer
-     * @param buffer Pointer to variant data
-     * @param size Size of buffer
+     * Find the genotype block of a whole variant record without materializing
+     * its identity fields: the ID strings and alleles are skipped by their
+     * length prefixes, each prefix and field bound-checked against size, so a
+     * corrupt record throws rather than reads past the buffer. The decode
+     * paths take identity from the BGI and only need this offset.
+     *
+     * @param buffer Start of the variant record
+     * @param size Bytes available at buffer (the record size)
      * @param layout BGEN layout version
-     * @param compression Compression type (needed for v1.1 uncompressed size calculation)
-     * @param expected_samples Expected number of samples (for v1.1 validation)
-     * @return Parsed variant metadata and bytes consumed
+     * @param compression Compression type (v1.1 uncompressed has no length field)
+     * @param expected_samples The header's sample count (checked for v1.1)
+     * @param genotype_offset Out: offset of the genotype block from buffer
+     * @param genotype_length Out: the record's declared genotype block length
+     *        (not checked against size here)
      */
-    static std::pair<VariantMetadata, size_t> parse(const uint8_t* buffer, size_t size,
-                                                    LayoutType layout, CompressionType compression,
-                                                    uint32_t expected_samples);
+    static void locate_genotype(const uint8_t* buffer, size_t size, LayoutType layout,
+                                CompressionType compression, uint32_t expected_samples,
+                                size_t& genotype_offset, uint32_t& genotype_length);
 
    private:
-    // Parse v1.1 format variant
-    static std::pair<VariantMetadata, size_t> parseV11(const uint8_t* buffer, size_t size,
-                                                       CompressionType compression,
-                                                       uint32_t expected_samples);
-
-    // Parse v1.2 format variant
-    static std::pair<VariantMetadata, size_t> parseV12(const uint8_t* buffer, size_t size);
-
     // Helper to read little-endian integers
     template <typename T>
     static T read_le(const uint8_t* ptr) {
@@ -67,9 +66,9 @@ class VariantParser {
         return value;
     }
 
-    // Helper to read a length-prefixed string
-    static std::string readLengthPrefixedString(const uint8_t* buffer, size_t& pos, size_t max_size,
-                                                bool use_32bit_length = false);
+    // Step pos past a length-prefixed string (2- or 4-byte length)
+    static void skipLengthPrefixedString(const uint8_t* buffer, size_t& pos, size_t max_size,
+                                         bool use_32bit_length = false);
 };
 
 }  // namespace bgen

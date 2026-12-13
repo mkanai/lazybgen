@@ -27,8 +27,10 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
@@ -53,6 +55,29 @@ _DEFAULT_THREADS = 16
 # Splitting costs a thread hand-off per chunk, which is only worth it once a
 # batch has enough ranges to overlap. Below this a batch is fetched inline.
 _MIN_RANGES_TO_SPLIT = 4
+
+# A streamed read (range_stream) keeps up to this many requests in flight, each
+# on a pool thread, so the pool is at least this wide. Measured on a
+# same-region GCS object (500k samples x 10k variants, n2-highmem-16): 1000
+# scattered variants (~0.9 MiB each) read in 0.78-0.85 s with 128 in flight
+# against 0.93-1.07 s with 64; dense reads are no longer fetch-bound and did
+# not change between 4 and 16 MiB requests or 256 and 512 MiB windows.
+_DEFAULT_STREAM_REQUESTS = 128
+_MIB = 1024 * 1024
+# Neighbouring records merge into requests of up to this size.
+_DEFAULT_STREAM_REQUEST_MB = 4
+# Bytes in flight start here (a few requests, so a slow link is not flooded
+# before its speed is known), then follow measured throughput up to the
+# maximum; bytes held (in flight, or fetched and not yet decoded) stay under the
+# last bound.
+_DEFAULT_STREAM_INITIAL_WINDOW_MB = 16
+_DEFAULT_STREAM_WINDOW_MB = 256
+_DEFAULT_STREAM_HELD_MB = 512
+
+# A large object download (the .bgi index) is fetched in pieces of this size,
+# this many at once.
+_DOWNLOAD_PIECE = 8 * _MIB
+_DOWNLOAD_IN_FLIGHT = 32
 
 _pool: Optional[ThreadPoolExecutor] = None
 _pool_lock = threading.Lock()
@@ -116,17 +141,43 @@ def _thread_count() -> int:
     return max(1, value)
 
 
+def _env_int(name: str, default: int) -> int:
+    """A positive integer from the environment, or the default."""
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(1, value)
+
+
+def _stream_limits() -> Tuple[int, int, int, int, int]:
+    """(request bytes, requests, initial window, window, held) for a streamed read."""
+    requests = _env_int("LAZYBGEN_REMOTE_REQUESTS", _DEFAULT_STREAM_REQUESTS)
+    request = _env_int("LAZYBGEN_REMOTE_REQUEST_MB", _DEFAULT_STREAM_REQUEST_MB) * _MIB
+    window = _env_int("LAZYBGEN_REMOTE_WINDOW_MB", _DEFAULT_STREAM_WINDOW_MB) * _MIB
+    initial = min(window, _env_int("LAZYBGEN_REMOTE_INITIAL_WINDOW_MB", _DEFAULT_STREAM_INITIAL_WINDOW_MB) * _MIB)
+    held = max(window, _env_int("LAZYBGEN_REMOTE_HELD_MB", _DEFAULT_STREAM_HELD_MB) * _MIB)
+    return request, requests, initial, window, held
+
+
 def _shared_pool() -> ThreadPoolExecutor:
     """Process-wide fetch pool, created on first use.
 
     One pool for the process rather than one per reader, so opening many readers
-    cannot multiply the number of sockets in flight.
+    cannot multiply the number of sockets in flight: its width bounds the
+    streamed requests (range_stream) in flight across every reader in the
+    process. A batched cat_ranges call issues several requests per pool slot,
+    and the sequential handle's reads run on the caller's thread, outside it.
     """
     global _pool
     if _pool is None:
         with _pool_lock:
             if _pool is None:
-                _pool = ThreadPoolExecutor(max_workers=_thread_count(), thread_name_prefix="lazybgen-obstore")
+                width = max(_thread_count(), _stream_limits()[1])
+                _pool = ThreadPoolExecutor(max_workers=width, thread_name_prefix="lazybgen-obstore")
     return _pool
 
 
@@ -152,6 +203,74 @@ def split_url(url: str) -> Tuple[str, str, str]:
     return scheme, bucket, key
 
 
+_default_project_cache: Dict[Tuple[Any, ...], str] = {}
+
+# What google.auth.default() takes the project from: the credentials file, the
+# project variables, and the gcloud configuration (its active name and file).
+_PROJECT_ENV = (
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT",
+    "CLOUDSDK_ACTIVE_CONFIG_NAME",
+    "CLOUDSDK_CONFIG",
+)
+
+
+def _project_cache_key() -> Tuple[Any, ...]:
+    env = tuple(os.environ.get(v) for v in _PROJECT_ENV)
+    config_dir = os.environ.get("CLOUDSDK_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "gcloud")
+
+    def mtime(path: Optional[str]) -> Optional[int]:
+        try:
+            return os.stat(path).st_mtime_ns if path else None
+        except OSError:
+            return None
+
+    active = os.environ.get("CLOUDSDK_ACTIVE_CONFIG_NAME")
+    if not active:
+        try:
+            with open(os.path.join(config_dir, "active_config")) as fh:
+                active = fh.read().strip()
+        except OSError:
+            active = None
+    active = active or "default"
+    stamps = (
+        # The credentials file itself (replaced in place keeps its path), and
+        # the gcloud application-default credentials.
+        mtime(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")),
+        mtime(os.path.join(config_dir, "application_default_credentials.json")),
+        active,
+        mtime(os.path.join(config_dir, "configurations", f"config_{active}")),
+    )
+    return env + tuple(stamps)
+
+
+def _default_gcp_project() -> Optional[str]:
+    """The environment's default project, resolved once per configuration.
+
+    google.auth.default() reads application-default credentials and may ask
+    the gcloud CLI for the project, which can take hundreds of milliseconds;
+    a remote open translates its storage options more than once. Only a found
+    project is kept, keyed by what the lookup reads (the credential and project
+    variables, and the modification times of the gcloud configuration), so
+    switching credentials, project or gcloud configuration resolves again; a
+    failed lookup is retried next time.
+    """
+    key = _project_cache_key()
+    project = _default_project_cache.get(key)
+    if project is None:
+        try:
+            import google.auth
+
+            _credentials, found = google.auth.default()
+        except Exception:
+            found = None
+        if found:
+            project = _default_project_cache[key] = str(found)
+    return project
+
+
 def _billing_project(options: Dict[str, Any]) -> str:
     """Resolve the project billed for a GCS requester-pays read.
 
@@ -172,12 +291,7 @@ def _billing_project(options: Dict[str, Any]) -> str:
         if value:
             return value
 
-    try:
-        import google.auth
-
-        _credentials, default_project = google.auth.default()
-    except Exception:
-        default_project = None
+    default_project = _default_gcp_project()
     if default_project:
         return str(default_project)
 
@@ -298,7 +412,7 @@ def _require_adc_obstore_can_use() -> None:
         return
     if kind not in _OBSTORE_ADC_TYPES:
         raise UnsupportedStorageOption(
-            f"the credentials at {path!r} are of type {kind!r}, which the obstore " "transport cannot load"
+            f"the credentials at {path!r} are of type {kind!r}, which the obstore transport cannot load"
         )
 
 
@@ -520,7 +634,7 @@ class ObstoreFileSystem:
         # open and again when it opens the sequential handle, and a remote HEAD
         # is a full round trip; the file cannot change under an open reader
         # anyway, so one lookup serves both.
-        self._sizes: Dict[str, int] = {}
+        self._heads: Dict[str, Dict[str, Any]] = {}
         self._sizes_lock = threading.Lock()
         # At most one anonymous retry per filesystem (see _call_with_anon_retry),
         # so a fan-out cannot turn one missing credential into N retries.
@@ -602,26 +716,39 @@ class ObstoreFileSystem:
         """Return object metadata, including ``size`` in bytes."""
         return {"name": url, "size": self._size(url), "type": "file"}
 
-    def _size(self, url: str) -> int:
-        """Object size in bytes, fetched once per URL per instance."""
+    def _head(self, url: str) -> Dict[str, Any]:
+        """Object metadata (size, e_tag, version, last_modified), fetched once
+        per URL per instance."""
         import obstore
 
         with self._sizes_lock:
-            size = self._sizes.get(url)
-        if size is None:
+            meta = self._heads.get(url)
+        if meta is None:
 
-            def head() -> int:
+            def head() -> Dict[str, Any]:
                 store, key = self._store(url)
                 _note_io()
-                return int(obstore.head(store, key)["size"])
+                return dict(obstore.head(store, key))
 
             # The reader's first obstore call for a file, so this is where a
             # missing credential surfaces and where the retry belongs: it runs on
             # one thread, before any fan-out.
-            size = self._call_with_anon_retry(url, head)
+            meta = self._call_with_anon_retry(url, head)
             with self._sizes_lock:
-                self._sizes[url] = size
-        return size
+                self._heads[url] = meta
+        return meta
+
+    def _size(self, url: str) -> int:
+        """Object size in bytes, fetched once per URL per instance."""
+        return int(self._head(url)["size"])
+
+    def fingerprint(self, url: str) -> str:
+        """A string that changes when the object is replaced (size, ETag,
+        version, modification time)."""
+        from .remote import object_fingerprint
+
+        meta = self._head(url)
+        return object_fingerprint(meta["size"], meta.get("version"), meta.get("e_tag"))
 
     def cat_ranges(
         self,
@@ -692,6 +819,16 @@ class ObstoreFileSystem:
 
         return results
 
+    def range_stream(self, url: str) -> "_RangeStream":
+        """Byte ranges of one object fetched concurrently, returned as each finishes.
+
+        The reader keeps a window of these in flight across a whole selection
+        and decodes each range where it landed (see ``stream_inflate_decode``
+        in bgen_reader_impl.cpp).
+        """
+        store, key = self._store(url)
+        return _RangeStream(store, key)
+
     def open(self, url: str, mode: str = "rb", block_size: Optional[int] = None, **_kwargs: Any) -> "ObstoreFile":
         """Open a read-only sequential handle. Only ``"rb"`` is supported."""
         if mode not in ("rb", "br"):
@@ -700,20 +837,144 @@ class ObstoreFileSystem:
         return ObstoreFile(store, key, self._size(url), block_size or 1024 * 1024)
 
     def download(self, url: str, dest_path: str) -> None:
-        """Write a whole object to a local path."""
+        """Write a whole object to a local path.
+
+        An object larger than two pieces is fetched as pieces of
+        _DOWNLOAD_PIECE bytes, up to _DOWNLOAD_IN_FLIGHT at once on the shared
+        pool, and written at their offsets by this thread: one streamed GET is
+        about 5x slower than parallel ranged requests on a same-region object,
+        and a whole-chromosome index can be hundreds of MB. Every request is
+        conditional on the ETag the size lookup saw, so a file replaced during
+        the download fails it (and the caller's retry starts over) rather than
+        mixing two versions.
+        """
         import obstore
 
-        def fetch() -> None:
-            store, key = self._store(url)
-            _note_io()
-            response = obstore.get(store, key)
-            with open(dest_path, "wb") as handle:
-                for chunk in response.stream():
-                    handle.write(chunk)
+        # The size lookup comes first: it is where a missing credential
+        # surfaces and the anonymous fallback is decided.
+        meta = self._head(url)
+        size = int(meta["size"])
+        pinned = {"if_match": meta["e_tag"]} if meta.get("e_tag") else {}
+        _note_io()
+        if size <= 2 * _DOWNLOAD_PIECE:
 
-        # Downloading a remote .bgi is the first obstore call of a whole read, so
-        # it needs the same anonymous fallback as the size lookup.
-        self._call_with_anon_retry(url, fetch)
+            def fetch() -> None:
+                store, key = self._store(url)
+                response = obstore.get(store, key, options=dict(pinned))
+                with open(dest_path, "wb") as handle:
+                    for chunk in response.stream():
+                        handle.write(chunk)
+
+            self._call_with_anon_retry(url, fetch)
+            return
+
+        store, key = self._store(url)
+
+        def piece(start: int, end: int) -> Any:
+            options = dict(pinned, range=(start, end))
+            return obstore.get(store, key, options=options).bytes()
+
+        pool = _shared_pool()
+        starts = list(range(0, size, _DOWNLOAD_PIECE))
+        pending: Dict[int, Any] = {}
+        with open(dest_path, "wb") as handle:
+            try:
+                next_piece = 0
+                while next_piece < len(starts) or pending:
+                    while next_piece < len(starts) and len(pending) < _DOWNLOAD_IN_FLIGHT:
+                        start = starts[next_piece]
+                        pending[start] = pool.submit(piece, start, min(start + _DOWNLOAD_PIECE, size))
+                        next_piece += 1
+                    done, not_done = wait(pending.values(), return_when=FIRST_COMPLETED)
+                    for start, future in list(pending.items()):
+                        if future not in done:
+                            continue
+                        del pending[start]
+                        view = memoryview(future.result())
+                        want = min(start + _DOWNLOAD_PIECE, size) - start
+                        if len(view) != want:
+                            raise OSError(f"short read of {url} at {start}: {len(view)} of {want} bytes")
+                        handle.seek(start)
+                        handle.write(view)
+                        view = future = None
+                    done = not_done = None
+            finally:
+                # Requests still in flight drop their bytes when they finish;
+                # none writes to the file, and nothing here keeps them (a
+                # traceback holds this frame).
+                for future in pending.values():
+                    future.cancel()
+                pending.clear()
+                done = not_done = view = future = None  # noqa: F841
+
+
+class _RangeStream:
+    """Ranges of one object in flight on the shared pool, collected as they finish.
+
+    ``submit`` starts a ``get_range``; ``wait`` returns ``(id, buffer, seconds)``
+    for each finished range, raising the first failed range's error. Retries are
+    object_store's own (per request); nothing is retried here. ``close``
+    forgets every range not yet collected: one not started never runs, and one
+    still running drops its bytes when its pool thread finishes it.
+
+    Only the ids of finished ranges go through the queue, and only this object
+    holds the futures, so nothing outside it keeps a fetched buffer alive.
+    """
+
+    def __init__(self, store: Any, key: str):
+        self._store = store
+        self._key = key
+        self._finished: "queue.SimpleQueue[int]" = queue.SimpleQueue()
+        self._futures: Dict[int, Any] = {}
+        self.limits = _stream_limits()
+        _note_io()
+
+    def submit(self, ident: int, start: int, end: int) -> None:
+        import obstore
+
+        store, key, finished = self._store, self._key, self._finished
+
+        def fetch() -> Tuple[Any, float]:
+            began = time.monotonic()
+            data = obstore.get_range(store, key, start=start, end=end)
+            return data, time.monotonic() - began
+
+        future = _shared_pool().submit(fetch)
+        self._futures[ident] = future
+        future.add_done_callback(lambda _f: finished.put(ident))
+
+    def wait(self, timeout: float) -> List[Tuple[int, Any, float]]:
+        try:
+            ident = self._finished.get(timeout=timeout)
+        except queue.Empty:
+            return []
+        out = []
+        future = data = None
+        try:
+            while True:
+                future = self._futures.pop(ident, None)
+                if future is not None:  # None: forgotten by close()
+                    data, seconds = future.result()
+                    out.append((ident, data, seconds))
+                try:
+                    ident = self._finished.get_nowait()
+                except queue.Empty:
+                    return out
+        except BaseException:
+            # The traceback keeps this frame; leave no buffer reachable from it.
+            out.clear()
+            future = data = None
+            raise
+
+    def close(self) -> None:
+        futures, self._futures = self._futures, {}
+        future = None
+        try:
+            for future in futures.values():
+                future.cancel()
+        finally:
+            futures.clear()
+            future = None  # noqa: F841  (nothing reachable from a traceback)
 
 
 class ObstoreFile:

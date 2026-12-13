@@ -21,8 +21,9 @@ namespace lazybgen {
 namespace bgen {
 
 // CPU feature detection. Initialized exactly once via std::call_once: the decode
-// kernels (filtered v1.2, v1.1) call can_use_simd_dosage() from the parallel
-// decode workers, so a lazy unsynchronized init would be a data race.
+// kernels (v1.1, filtered v1.2) call can_use_simd_dosage() or
+// compute_dosages_filtered_simd() from the parallel decode workers, so a lazy
+// unsynchronized init would be a data race.
 static std::once_flag g_simd_once;
 static bool g_has_avx2 = false;
 static bool g_has_neon = false;
@@ -75,30 +76,36 @@ static inline uint32_t read_le32(const uint8_t* ptr) {
 // Forward declarations of helper functions
 static void compute_dosages_filtered_8bit_simd(const uint8_t* prob_data, float* output,
                                                const int* sample_indices, size_t n_indices,
-                                               const uint8_t* missing_mask);
+                                               const uint8_t* missing_mask, DosageRange& r);
 
 static void compute_dosages_filtered_16bit_simd(const uint8_t* prob_data, float* output,
                                                 const int* sample_indices, size_t n_indices,
-                                                const uint8_t* missing_mask);
+                                                const uint8_t* missing_mask, DosageRange& r);
 
 static void compute_dosages_filtered_32bit_simd(const uint8_t* prob_data, float* output,
                                                 const int* sample_indices, size_t n_indices,
-                                                const uint8_t* missing_mask);
+                                                const uint8_t* missing_mask, DosageRange& r);
 
 // Optimized filtered dosage computation
-void compute_dosages_filtered_simd(const uint8_t* prob_data, float* output,
-                                   const int* sample_indices, size_t n_indices,
-                                   uint8_t bits_per_prob, const uint8_t* missing_mask) {
+DosageRange compute_dosages_filtered_simd(const uint8_t* prob_data, float* output,
+                                          const int* sample_indices, size_t n_indices,
+                                          uint8_t bits_per_prob, const uint8_t* missing_mask) {
+    // The kernels below read g_has_avx2 / g_has_neon directly, and on a CPU
+    // without either they run their scalar loops over every sample. Each folds
+    // the range of what it stores into r in the same loop that stores it.
+    detect_cpu_features();
+    DosageRange r;
     if (bits_per_prob == 8) {
         compute_dosages_filtered_8bit_simd(prob_data, output, sample_indices, n_indices,
-                                           missing_mask);
+                                           missing_mask, r);
     } else if (bits_per_prob == 16) {
         compute_dosages_filtered_16bit_simd(prob_data, output, sample_indices, n_indices,
-                                            missing_mask);
+                                            missing_mask, r);
     } else if (bits_per_prob == 32) {
         compute_dosages_filtered_32bit_simd(prob_data, output, sample_indices, n_indices,
-                                            missing_mask);
+                                            missing_mask, r);
     }
+    return r;
 }
 
 // Helper functions for filtered computation
@@ -106,7 +113,8 @@ void compute_dosages_filtered_simd(const uint8_t* prob_data, float* output,
 // AVX2 part of the kernel below; returns the index the scalar tail resumes from.
 LAZYBGEN_TARGET_AVX2 static size_t filtered_8bit_avx2(const uint8_t* prob_data, float* output,
                                                const int* sample_indices, size_t n_indices,
-                                               const uint8_t* missing_mask, size_t i) {
+                                               const uint8_t* missing_mask, size_t i,
+                                               DosageRange& r) {
     // Process 8 samples at a time with AVX2
     // Divide (not multiply by 1/255) so every lane rounds exactly like the
     // scalar tail and the full-sample decode.
@@ -159,8 +167,10 @@ LAZYBGEN_TARGET_AVX2 static size_t filtered_8bit_avx2(const uint8_t* prob_data, 
         for (int j = 0; j < 8; ++j) {
             if (is_missing[j] || (static_cast<int>(prob_aa[j]) + prob_ab[j] > 255)) {
                 output[i + j] = std::nanf("");
+                r.any_nan = true;
             } else {
                 output[i + j] = result[j];
+                r.valid(result[j]);
             }
         }
     }
@@ -170,12 +180,12 @@ LAZYBGEN_TARGET_AVX2 static size_t filtered_8bit_avx2(const uint8_t* prob_data, 
 
 static void compute_dosages_filtered_8bit_simd(const uint8_t* prob_data, float* output,
                                                const int* sample_indices, size_t n_indices,
-                                               const uint8_t* missing_mask) {
+                                               const uint8_t* missing_mask, DosageRange& r) {
     size_t i = 0;
 
 #ifdef LAZYBGEN_X86_AVX2
     if (g_has_avx2) {
-        i = filtered_8bit_avx2(prob_data, output, sample_indices, n_indices, missing_mask, i);
+        i = filtered_8bit_avx2(prob_data, output, sample_indices, n_indices, missing_mask, i, r);
     }
 #elif defined(__aarch64__)
     if (g_has_neon) {
@@ -223,8 +233,10 @@ static void compute_dosages_filtered_8bit_simd(const uint8_t* prob_data, float* 
                 // prob_bb wrap as unsigned) decodes to NaN.
                 if (is_missing[j] || (static_cast<int>(prob_aa[j]) + prob_ab[j] > 255)) {
                     output[i + j] = std::nanf("");
+                    r.any_nan = true;
                 } else {
                     output[i + j] = result[j];
+                    r.valid(result[j]);
                 }
             }
         }
@@ -244,12 +256,15 @@ static void compute_dosages_filtered_8bit_simd(const uint8_t* prob_data, float* 
 
         if (is_missing) {
             output[i] = std::nanf("");
+            r.any_nan = true;
             continue;
         }
 
         uint8_t prob_aa = prob_data[idx * 2];
         uint8_t prob_ab = prob_data[idx * 2 + 1];
-        output[i] = decode_dosage_8bit<float>(prob_aa, prob_ab);
+        const float v = decode_dosage_8bit<float>(prob_aa, prob_ab);
+        output[i] = v;
+        r.add(v);
     }
 }
 
@@ -257,7 +272,8 @@ static void compute_dosages_filtered_8bit_simd(const uint8_t* prob_data, float* 
 // AVX2 part of the kernel below; returns the index the scalar tail resumes from.
 LAZYBGEN_TARGET_AVX2 static size_t filtered_16bit_avx2(const uint8_t* prob_data, float* output,
                                                const int* sample_indices, size_t n_indices,
-                                               const uint8_t* missing_mask, size_t i) {
+                                               const uint8_t* missing_mask, size_t i,
+                                               DosageRange& r) {
     // Process 8 samples at a time with AVX2
     // Divide, as in the 8-bit kernel, to match the scalar decode exactly.
     const __m256 denom = _mm256_set1_ps(65535.0f);
@@ -301,8 +317,10 @@ LAZYBGEN_TARGET_AVX2 static size_t filtered_16bit_avx2(const uint8_t* prob_data,
             bool is_missing = missing_mask && (missing_mask[idx] & 0x80) != 0;
             if (is_missing || (prob_aa_arr[j] + prob_ab_arr[j] > 65535)) {
                 output[i + j] = std::nanf("");
+                r.any_nan = true;
             } else {
                 output[i + j] = result[j];
+                r.valid(result[j]);
             }
         }
     }
@@ -312,12 +330,12 @@ LAZYBGEN_TARGET_AVX2 static size_t filtered_16bit_avx2(const uint8_t* prob_data,
 
 static void compute_dosages_filtered_16bit_simd(const uint8_t* prob_data, float* output,
                                                 const int* sample_indices, size_t n_indices,
-                                                const uint8_t* missing_mask) {
+                                                const uint8_t* missing_mask, DosageRange& r) {
     size_t i = 0;
 
 #ifdef LAZYBGEN_X86_AVX2
     if (g_has_avx2) {
-        i = filtered_16bit_avx2(prob_data, output, sample_indices, n_indices, missing_mask, i);
+        i = filtered_16bit_avx2(prob_data, output, sample_indices, n_indices, missing_mask, i, r);
     }
 #elif defined(__aarch64__)
     if (g_has_neon) {
@@ -367,8 +385,10 @@ static void compute_dosages_filtered_16bit_simd(const uint8_t* prob_data, float*
                 bool is_missing = missing_mask && (missing_mask[idx] & 0x80) != 0;
                 if (is_missing || (prob_aa_arr[j] + prob_ab_arr[j] > 65535)) {
                     output[i + j] = std::nanf("");
+                    r.any_nan = true;
                 } else {
                     output[i + j] = result[j];
+                    r.valid(result[j]);
                 }
             }
         }
@@ -388,12 +408,15 @@ static void compute_dosages_filtered_16bit_simd(const uint8_t* prob_data, float*
 
         if (is_missing) {
             output[i] = std::nanf("");
+            r.any_nan = true;
             continue;
         }
 
         uint16_t prob_aa = read_le16(prob_data + idx * 4);
         uint16_t prob_ab = read_le16(prob_data + idx * 4 + 2);
-        output[i] = decode_dosage_16bit<float>(prob_aa, prob_ab);
+        const float v = decode_dosage_16bit<float>(prob_aa, prob_ab);
+        output[i] = v;
+        r.add(v);
     }
 }
 
@@ -401,7 +424,7 @@ static void compute_dosages_filtered_16bit_simd(const uint8_t* prob_data, float*
 // arithmetic with AVX2/FMA everywhere, and the baseline build is slower.
 LAZYBGEN_ALWAYS_INLINE void filtered_32bit_body(const uint8_t* prob_data, float* output,
                                                 const int* sample_indices, size_t n_indices,
-                                                const uint8_t* missing_mask) {
+                                                const uint8_t* missing_mask, DosageRange& r) {
     size_t i = 0;
 
 #ifdef __x86_64__
@@ -430,20 +453,16 @@ LAZYBGEN_ALWAYS_INLINE void filtered_32bit_body(const uint8_t* prob_data, float*
                 }
             }
 
-            // Store results
+            // Store results; a missing sample (BGEN v1.2/v1.3: one byte per
+            // sample, high bit 0x80) is NaN whatever its probabilities.
             for (int j = 0; j < 4; ++j) {
-                output[i + j] = static_cast<float>(dosages[j]);
-            }
-
-            // Handle missing values
-            if (missing_mask) {
-                for (int j = 0; j < 4; ++j) {
-                    const size_t idx = static_cast<size_t>(sample_indices[i + j]);
-                    // BGEN v1.2/v1.3: one byte per sample, high bit 0x80 = missing.
-                    if (missing_mask[idx] & 0x80) {
-                        output[i + j] = std::nanf("");
-                    }
+                float v = static_cast<float>(dosages[j]);
+                if (missing_mask &&
+                    (missing_mask[static_cast<size_t>(sample_indices[i + j])] & 0x80)) {
+                    v = std::nanf("");
                 }
+                output[i + j] = v;
+                r.add(v);
             }
         }
     }
@@ -462,33 +481,36 @@ LAZYBGEN_ALWAYS_INLINE void filtered_32bit_body(const uint8_t* prob_data, float*
 
         if (is_missing) {
             output[i] = std::nanf("");
+            r.any_nan = true;
             continue;
         }
 
         uint32_t prob_aa = read_le32(prob_data + idx * 8);
         uint32_t prob_ab = read_le32(prob_data + idx * 8 + 4);
-        output[i] = decode_dosage_32bit<float>(prob_aa, prob_ab);
+        const float v = decode_dosage_32bit<float>(prob_aa, prob_ab);
+        output[i] = v;
+        r.add(v);
     }
 }
 
 #ifdef LAZYBGEN_X86_AVX2
 LAZYBGEN_TARGET_AVX2 static void filtered_32bit_avx2(const uint8_t* prob_data, float* output,
                                                      const int* sample_indices, size_t n_indices,
-                                                     const uint8_t* missing_mask) {
-    filtered_32bit_body(prob_data, output, sample_indices, n_indices, missing_mask);
+                                                     const uint8_t* missing_mask, DosageRange& r) {
+    filtered_32bit_body(prob_data, output, sample_indices, n_indices, missing_mask, r);
 }
 #endif
 
 static void compute_dosages_filtered_32bit_simd(const uint8_t* prob_data, float* output,
                                                 const int* sample_indices, size_t n_indices,
-                                                const uint8_t* missing_mask) {
+                                                const uint8_t* missing_mask, DosageRange& r) {
 #ifdef LAZYBGEN_X86_AVX2
     if (g_has_avx2) {
-        filtered_32bit_avx2(prob_data, output, sample_indices, n_indices, missing_mask);
+        filtered_32bit_avx2(prob_data, output, sample_indices, n_indices, missing_mask, r);
         return;
     }
 #endif
-    filtered_32bit_body(prob_data, output, sample_indices, n_indices, missing_mask);
+    filtered_32bit_body(prob_data, output, sample_indices, n_indices, missing_mask, r);
 }
 
 // BGEN v1.1 SIMD implementation
